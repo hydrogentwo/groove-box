@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Desktop launch: 96 kHz design window
-cd "$(dirname "$0")"
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 export GROOVEBOX_PROFILE=desktop
-export GROOVEBOX_SAMPLE_RATE=96000
-exec python3 groovebox.py
+export GROOVEBOX_SAMPLE_RATE="${GROOVEBOX_SAMPLE_RATE:-96000}"
+exec bash "$ROOT/scripts/launch_entry.sh" "$@"

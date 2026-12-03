@@ -1,603 +1,848 @@
-# Groovebox — Complete V1
+# SSSS — Superdimensional Seed-driven Self-composing Synthesizer
 
-## Goal
-Groovebox is a deterministic audiovisual composition system built around a shared mathematical state. The same composition state drives audio, live visualization, video export, and generated software/game packages.
+*Mathematician's Groovebox — a deterministic generative music, visual, and game engine.*
 
-Design pillars:
-1. **Deterministic:** the same seed and composition inputs reproduce the same canonical state.
-2. **Order-independent:** canonical engine activation is reconciled from state, not activation order.
-3. **Non-destructive:** user-authored composition remains the carrier; canonical engines fill or transform available structure without silently replacing protected material.
-4. **Unified:** audio, visual, video, and game outputs derive from the same composition fingerprint and phase/harmonic vocabulary.
-5. **Self-describing visuals:** every live instrument owns exactly one visual object whose geometry, motion, color, fade, and harmonic detail are derived from that instrument's live composition record.
 
-## Dependencies (all platforms)
+A deterministic generative music, visual, and game engine driven by mathematical seeds.
 
-**Python packages (pip)** — required on every OS:
+## What is proven
 
-| Package | Purpose |
+The full mathematics, with equations, and the case for why the design is scientifically sound (and where it is
+only one arbitrary, rather complex choice among many) is in **[MATHEMATICS.md](MATHEMATICS.md)**.
+
+| Claim | Result (offscreen app, real code paths) |
 |---|---|
-| `PyQt6` | UI |
-| `numpy` | DSP / buffers |
-| `scipy` | WAV I/O helpers, signal utilities |
-| `sounddevice` | Real-time audio I/O |
-| `Pillow` | Frame export (PNG) for video |
+| Determinism | Same seed → bit-identical audio **and** video frames, in one process and across processes |
+| Any kind → any kind | **81 / 81** pairs: sound, image, video, MIDI, text, data, seed, project, game |
+| Symbolic completeness | Every finite note sequence is exactly a seed program: 200 / 200 melodies, 0.0 Hz error. MIDI → seed is lossless |
+| Save → load | 303 / 312 changed controls restored exactly (the rest are excluded on purpose or recomputed) |
+| Engine sync | Every engine's saved state survives snapshot → apply → snapshot, with defaults and with every engine on |
+| Clean measurement | Two renders with the engines off differ by 0.000000 (audio) and 0.000 (video), so an engine's effect is measurable on its own |
+| Engines together | SEEDED, EUCLIDEAN and LOCK compose on modulation (19 / 19 checks); couplings do nothing unless both engines are on |
+| Every stage reaches exports | Local FX, Layer EQ and Mod Osc act on the export mixdown and undo exactly; Global FX acts at the master stage (12 / 12 checks) |
+| Project ⇄ OBJ | A song exported as OBJ opens as a normal mesh and gives back the bit-exact audio and the project; any other OBJ imports as sound (12 / 12 checks) |
+| Video meshes | Meshes built from each frame's audio are drawn on every frame and are deterministic; a loaded OBJ is drawn large in the centre with an outline; GOAVA shapes show with the GOAVA sound engine off |
+| Project load | 0.3–0.8 s with no UI stall over 0.6 s afterwards (was ~2 s plus a 2.4 s stall), and the loaded project renders sample-for-sample the same |
+| UI responsiveness | Idle UI-thread stall 44.6 s → 3.1 s per minute (offscreen, 4 cores); the main window's minimum width 6,344 px → 504 px, so it fits an 800 px screen; 319 / 319 button presses delivered; all 5 main scroll areas scroll; Party Mode switches itself off above 20 % UI time |
+| Signed updates | Ed25519 equals the RFC 8032 test vector; a tampered package is refused |
 
-**System tools**
+**Not claimed:** that every recorded sound has a short seed (audio → seed is a structural estimate), or that a measured
+difference means better music.
 
-| Tool | Purpose |
-|---|---|
-| **Python 3.9+** (3.10–3.12 recommended) | Runtime |
-| **ffmpeg** + **ffprobe** (full build with encoders) | Video/audio export (mp4/webm/avi, mp3/flac/…) |
-| PortAudio / ALSA / CoreAudio (via sounddevice) | Playback |
+### Guidelines
+1. Decide with the seed and edit structure on canonical lanes; keep artistic edits on user lanes. The defaults are neutral, so only structural enhancement is heard.
+2. RAND makes reproducible seed children by default. Right-click RAND → **Pure** when you want unrepeatable randomness; the captured value is still saved, so the project replays.
+3. To compare two versions, export both and save A − B. Silence or grey means identical.
+4. On small machines set the RAM budget (Monitor panel). The tiers keep exports serial and video chunks small.
+5. Games keep one savestate each per Groovebox. Delete one or all from the Game Editor.
+6. To record onto a USB stick or SD card, pick it under **Save to:** (Export, Batch or Live Player) *before* recording. Press ↻ after plugging in; an unmounted stick shows as "⚠ … not mounted (click to mount)", and **📂 Choose a folder…** reaches any other location. Press ⏏ Flush before unplugging.
+7. Quick Rack ▸ 🧊 OBJ exports the whole song as a 3D model (with the exact audio and project inside) and imports any OBJ as sound. "Show an OBJ in the video" puts a model in the centre of every frame.
 
-### One-shot installers (preferred)
+## Recent release additions (R104–R107)
+
+This source tree includes the following additions on top of the existing Groovebox application. The detailed engineering notes are `RELEASE-R104-EXPORT-RECOVERY-DEPENDENCIES-20261118.md`, `RELEASE-R105-GROOVEBOX-INTELLIGENCE-LAYER-20261118.md`, and `RELEASE-R106-MULTIDIM-INSTRUMENT-RENAMES-20261118.md`.
+
+### R107 — launch integrity and pre-provisioned language runtimes
+
+- All supported launch paths disable Python bytecode writes before the project import tree is loaded. The ISO build syntax-checks sources without creating `__pycache__` in the immutable application payload; release archives exclude `.pyc` and cache directories.
+- Normal GUI launches use a root-scoped Qt local-server handoff. A second launch activates the existing main window and exits before constructing a second Groovebox window. Helper/game dispatch remains separate.
+- The in-app **Apps & Scripts** list filters Groovebox's own desktop launchers, so it cannot offer the running workstation as an external app to launch again.
+- The sOS image prepares C/C++, Go, Julia 1.11.7, Python, Shell, and LuaJIT (`lupa`). JuliaCall/PythonCall is installed and warmed during image construction; the sOS launcher points it at the bundled Julia and enforces offline package resolution at runtime.
+- Rust is shipped as a compressed host toolchain archive with lazy extraction on the first Rust build. This avoids loading the full compiler/sysroot into the live root at boot; the prebuilt native Rust accelerator remains available immediately.
+- The ISO finalizer verifies Go, Julia, LuaJIT, JuliaCall, and the Groovebox Julia source smoke test inside the target rootfs.
+
+### R104 — interrupted export recovery
+
+- Export queue records retain stage identity, options, output paths, and dependency edges.
+- Video-mux stages can be persisted even when they do not own a standalone project snapshot.
+- Recovery restores the dependency graph before starting workers, so downstream mux jobs do not race ahead of audio/video prerequisites.
+- The recovery layer validates completed prerequisite outputs using content fingerprints; missing or changed outputs keep dependent work held for inspection instead of being silently treated as complete.
+
+### R105 — shared intelligence services
+
+The shared service module `groovebox_intelligence.py` provides reusable backend services for: unified parameter registration and deterministic source arbitration; destination-coverage reports; deterministic pattern variations; mathematical motif discovery; read-only Canonical conformance diagnostics; rational cross-media clock conversion; project integrity checks; content-addressed preview caching; export checkpoint validation; adaptive worker budgeting; performance-scene capture/recall; and project preflight.
+
+Project schema 4 persists the parameter-registry manifest, performance scenes, and intelligence settings, while migrating schema-3 projects without intentionally discarding unknown state. The services are shared backend APIs and persistence contracts; this release does **not** claim that every service has its own dedicated GUI panel or that every possible parameter destination is already connected.
+
+Determinism and safety constraints:
+
+- Pattern variations derive choices from stable hashes; they do not introduce ambient true-random probability. The variation operation preserves event count, pitch, onset, and duration.
+- Canonical conformance is diagnostic/read-only and does not rewrite Canonical Result/Profile or live composition state.
+- Performance scenes use the project-schema state contract rather than a second serializer.
+- Cross-media clock conversion uses rational arithmetic and integer ticks.
+- Adaptive worker budgeting respects conservative CPU/RAM limits and existing scheduler caps.
+
+### R106 — rename Multidim instrument GUI labels
+
+The Multidim window now uses the same editable display labels as the main instrument selector. To rename an instrument:
+
+1. Open **Multidim**.
+2. Select the instrument in the **Instrument** selector.
+3. Enter the desired name in **Custom GUI label…**.
+4. Select **Apply name**.
+5. To restore the default instrument name, clear the field and select **Apply name** again.
+
+Names are trimmed, whitespace is normalized, and labels are limited to 48 characters. Duplicate display names are rejected. A successful rename refreshes both the Multidim selector and the main instrument selector; renames loaded from a project are reflected in Multidim as well.
+
+**Important identity rule:** a display name is only a GUI label. The stable instrument key remains the selector item data and continues to identify synth state, sequences, automation, patches, and Canonical references. Renaming therefore does not rename or migrate the underlying instrument identity. Display names are included in project save/load state.
+
+### Final-sweep validation notes
+
+The targeted regression command for the R104–R107 additions is:
 
 ```bash
-# Linux — auto-detects Fedora vs Ubuntu/Debian
-./install_deps_linux.sh
-# or force a family:
-./install_deps_linux.sh --fedora
-./install_deps_linux.sh --ubuntu
-
-# macOS (Homebrew + pip)
-./install_deps_macos.sh
-
-# Windows (PowerShell; uses winget when available)
-./install_deps_windows.ps1
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -q \
+  test_r107_launch_hardening_20261118.py \
+  test_export_recovery_dependency_contract_20261118.py \
+  test_groovebox_intelligence_r105.py \
+  test_multidim_instrument_rename_20261118.py \
+  test_r107_launch_hardening_20261118.py
 ```
 
-These scripts install the pip packages above **and** a usable ffmpeg, then verify imports.
+A no-cache Python syntax sweep and source/active-overlay parity can also be checked with:
 
-### Manual install
-
-**Ubuntu / Debian**
 ```bash
-sudo apt update
-sudo apt install -y python3 python3-pip python3-venv python3-dev build-essential \
-  ffmpeg libasound2-dev portaudio19-dev
-python3 -m pip install --upgrade pip
-python3 -m pip install numpy scipy PyQt6 sounddevice Pillow
+PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
+from pathlib import Path
+for p in Path('.').rglob('*.py'):
+    if '__pycache__' not in p.parts:
+        compile(p.read_bytes(), str(p), 'exec')
+print('Python syntax sweep: PASS')
+PY
+sha256sum groovebox.py multidim_ui.py groovebox_intelligence.py project_schema.py export_scheduler.py r32_finish.py \
+  BUILD_ISO/app-overlay-v35.22zz/groovebox.py \
+  BUILD_ISO/app-overlay-v35.22zz/multidim_ui.py \
+  BUILD_ISO/app-overlay-v35.22zz/groovebox_intelligence.py \
+  BUILD_ISO/app-overlay-v35.22zz/project_schema.py \
+  BUILD_ISO/app-overlay-v35.22zz/export_scheduler.py \
+  BUILD_ISO/app-overlay-v35.22zz/r32_finish.py
 ```
 
-**Fedora**
+A passing source-level test suite is not a substitute for launching the full PyQt application, testing real audio/video hardware, mastering an ISO, or booting that ISO on target hardware. Those runtime and hardware checks must be performed on a suitably provisioned test machine.
+
+## 3D video production and processing
+
+Quick Rack ▸ **3D Studio** can render a selected OBJ mesh with separate left- and right-eye camera views. Choose mono, side-by-side (SBS), or top-bottom (TB), per-eye resolution, frame rate, duration, and an optional soundtrack. The intermediate alpha render is encoded into a standard video container after rendering. This current path renders the selected OBJ; it does not yet composite every item in the scene list into a multi-object animated timeline.
+
+The **Process / convert** controls accept a rendered video and can convert SBS ↔ TB while keeping the two eye views separate, resize each eye independently (avoiding distortion when changing layout), change frame rate, trim a time range, and keep, replace, or mute audio. Stereo-to-mono selects the left eye. A mono source cannot become true stereoscopic depth merely by changing its layout; the tool refuses that conversion unless a caller explicitly requests duplicated 2D views. The processing path requires `ffmpeg` and `ffprobe`.
+
+## Extension sandbox boundary
+
+Python extensions are launched only through the Linux bubblewrap (`bwrap`) runtime. If bubblewrap is missing, execution fails closed; there is no silent unsandboxed fallback. The worker exposes no host home directory by default. Project and user-data access requires explicit permission plus an explicit directory supplied by the host; network access requires the `network-client` permission and a separate opt-in. GUI, audio/MIDI device, and general hardware permissions are rejected by this launcher until their dedicated brokers are wired. Resource ceilings are applied with `prlimit` (util-linux) for address space, CPU time, file descriptors, file size, process count, and core dumps, alongside the wall-clock timeout. This avoids Python `preexec_fn` work in the multithreaded GUI process. This is defense in depth, not a guarantee against kernel vulnerabilities.
+
+## Shared media memory fabric
+
+`groovebox_runtime.memory_fabric` provides immutable, reference-counted media blocks, generation-aware handles, read-only zero-copy borrows, per-scope budgets, and project/track/instrument/scene/frame-local indexes. It is a non-real-time ownership service: audio callbacks must use pre-acquired blocks and must never allocate, reclaim, or wait on this fabric.
+
+## UI and engine scheduling
+
+Background work uses a shared CPU/memory ceiling split between bulk, interactive, and a reserved canonical-engine lane when the machine has sufficient headroom. On Linux, worker threads receive best-effort relative niceness (engine `+2`, interactive `+4`, bulk `+6` by default); the main GUI thread and the PortAudio callback are not reprioritized. Adaptive bulk sizing cannot consume the reserved engine or interactive slots. Closing a tool window cancels queued jobs and invalidates stale UI results, but does not forcibly kill a running engine thread. Generic subprocess cleanup likewise leaves persistent app, game, media, render, and engine processes to their owning subsystem. These are scheduling/lifecycle safeguards, not a real-time guarantee; hardware, compositor, audio latency, and overload behavior still require measurement on the target machine.
+
+## 1. Run it and get sound
+
+You do **not** need to understand the math to use Groovebox.
+
+## Build Groovebox yourself
+
+If you do not want to build from source, use a prebuilt release for Windows, Linux, or macOS.
+
+If you **do** want to create a build yourself, the main build script is:
+
+```text
+BUILD_KIT/build.py
+```
+
+You normally do not need to run the individual internal build scripts manually.
+
+### Linux
+
+Open a terminal in the Groovebox project folder.
+
+First install the required Linux dependencies:
+
 ```bash
-# Full ffmpeg codecs come from RPM Fusion
-sudo dnf install -y \
-  https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
-  https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
-sudo dnf install -y python3 python3-pip python3-devel gcc gcc-c++ \
-  ffmpeg ffmpeg-libs alsa-lib-devel portaudio-devel
-python3 -m pip install --upgrade pip
-python3 -m pip install numpy scipy PyQt6 sounddevice Pillow
+chmod +x BUILD_KIT/install_dependencies_linux.sh
+./BUILD_KIT/install_dependencies_linux.sh
 ```
 
-**macOS**
+Then run the builder:
+
 ```bash
-brew install python ffmpeg portaudio
-python3 -m pip install --upgrade pip
-python3 -m pip install numpy scipy PyQt6 sounddevice Pillow
+cd BUILD_KIT
+python3 build.py
 ```
 
-**Windows**
+When the script finishes, check the build/output directory reported by the script for the finished package.
+
+### macOS
+
+Open Terminal in the Groovebox project folder.
+
+Install the required macOS dependencies:
+
+```bash
+chmod +x BUILD_KIT/install_dependencies_macos.sh
+./BUILD_KIT/install_dependencies_macos.sh
+```
+
+Then run:
+
+```bash
+cd BUILD_KIT
+python3 build.py
+```
+
+The builder will print the location of the generated build when it completes.
+
+### Windows
+
+Install Python if it is not already available, then open **PowerShell** or **Command Prompt** in the Groovebox project folder.
+
+Run:
+
 ```powershell
-# Python 3.12 from python.org or:
-winget install Python.Python.3.12
-winget install Gyan.FFmpeg
-python -m pip install --upgrade pip
-python -m pip install numpy scipy PyQt6 sounddevice Pillow
+cd BUILD_KIT
+py build.py
 ```
 
-Optional: place static `ffmpeg` / `ffprobe` binaries in `./bin/` next to `groovebox.py` (the app checks there first).
+If your installation uses `python` instead of the Windows `py` launcher:
 
-### Verify
+```powershell
+python build.py
+```
+
+The builder will print where it placed the completed Windows build.
+
+### If the build fails
+
+The build kit also includes:
+
+```text
+BUILD_KIT/BUILD_DIAGNOSTIC.sh
+```
+
+On Linux/macOS, you can run the diagnostic with:
+
 ```bash
-python3 -c "import numpy, scipy, PyQt6.QtCore, sounddevice, PIL; print('python deps OK')"
-ffmpeg -hide_banner -version | head -1
+chmod +x BUILD_KIT/BUILD_DIAGNOSTIC.sh
+./BUILD_KIT/BUILD_DIAGNOSTIC.sh
 ```
 
-## Run
+When reporting a build problem, include:
+
+```text
+Operating system:
+Groovebox version:
+Command you ran:
+Last part of the terminal output:
+```
+
+### sOS / native sCode build
+
+The sOS/sCode project has its own native build process.
+
+Build it with:
+
 ```bash
-./launch_desktop.sh
-# or: ./launch_mobile.sh
-# or: python3 groovebox.py
+./build/build_native.sh
 ```
 
-## Defaults
-| Control | Default |
-|---|---|
-| BPM | **120** |
-| Base Global Frequency | **432 Hz** |
-| Seed Weight | **0.72** |
-| FullWeight Seed | **ON** |
-| Full Unison Blend | **OFF**; blend control defaults to **0.55** |
-| Meum lattice | **MEUM ≈ 1.19758…** |
+Then run its test suite:
 
-## Open-World Sandbox Contract
+```bash
+./tests/run_all.sh
+```
 
-Games classified as `open_world` or `sandbox` are free-roaming by design. The player
-controls movement and look; the world never auto-spins or traps the player in a sigil,
-activity, or region. Sigils, hazards, portals, NPCs, resources, and rare activities
-are optional world content rather than progression cages.
+For the optional static native build:
 
-The world is region-based and sandboxable. Each procedural Loom region has persistent
-local state for placed objects, removed objects, notes, and visit count. Useful commands
-inside the game chat/console include:
+```bash
+SOS_STATIC=1 ./build/build_native.sh
+```
+
+To generate the native `.sapp` package repository:
+
+```bash
+./scripts/build_sapp_repo.sh
+```
+
+Packages are written to:
 
 ```text
-/sandbox              inspect the current region's editable state
-/build crate My Box  place a lightweight persistent sandbox object
-/remove               remove the most recently placed local object
-/note <text>          attach a note to the current region
-/region               alias for /sandbox
+build/sapp-repo-native/
 ```
 
-The GUI chat box is also the game console: slash commands are routed through the same
-command parser as the CLI, while ordinary text remains chat. This keeps local play and
-multiplayer chat on the same interaction path.
+To create the source release archives:
 
-## Quick Start
-1. Set BPM and sequence length.
-2. Select an instrument and program its pads/sequence.
-3. Leave Seed blank/0 for the no-seed mode, or enter a non-zero seed.
-4. Use Playlist to arrange operators over time.
-5. Press **Play** or export audio/video.
-6. Optionally use Euclidean/Phase-Lock, Seeded Harmonic Randomizer, Domain Equations, Patch Modular, or GOAVA.
-7. Use **Global Play** to author Script/Domain/Wire algorithms (Randomize is authoring-only; **Apply Algo to Master Mix** broadcasts). See *Global Play Panel* below.
-
-## Global Play Panel — algorithms, params, and launched windows
-
-The **Global Play** group on the main window is the project-level algorithm layer. It does **not** overwrite the seed field or per-instrument seed scripts. Authored algorithm text lives in `global_algo_state` until you **apply** it to the master mix / ensemble.
-
-### Layout (main panel)
-
-| Control | Role |
-|---|---|
-| **🎲 Randomize Global Play Algorithm** | Fills Script, Domain, Wire, and amount params from the Meum/PED vocabulary. **Authoring only** — does **not** apply to the ensemble until you press Apply. |
-| **▶ Apply Algo to Master Mix** | Toggle. When ON, script / domain / wire (as enabled in params) broadcast to the ensemble. When OFF, written music/shapes are left alone. Undoable. |
-| **Script Algo** (multi-line) | Project-level script over `t`, `MEUM`, `PHI`, `seed`, instrument `name` / `i`. Typical form: `def global_script(t, name, i): return …` |
-| **Domain Algo** (single line) | Equation string, e.g. `sin(t * MEUM) + cos(t * PHI)`. Hints update live (sin/cos → phase, log/exp → scale, domain → transmutor). |
-| **Wire Algo** button | Opens the **Global Wire Algo** window — routing matrix from detectors to targets. |
-| **Algo Params** button | Opens the **Global Algo Params** window — extended convolution / enable flags. |
-| **Mix / Script / Domain / Wire amount** sliders | 0–100%. Relative wet amounts for each layer when Apply is on. |
-
-### Launched windows (`Wire Algo` / `Algo Params`, and optional script/domain editors)
-
-Four panel kinds share the same chrome (translucent + math décor). Edits write only into `global_algo_state`:
-
-1. **Global Script Algo** — full multi-line editor for the script body (same language as the seed field: `sin`/`cos`/`isn`/`ics`, `MEUM`, `t`, conditionals, `return`).
-2. **Global Domain Algo** — domain equation editor + hints.
-3. **Global Wire Algo** — list of wires `{source, target, amount}`:
-   - **Detectors (sources):** `phase`, `energy`, `spectrum`, `goava`, `euclidean`, `seed`, `bpm`, `pair`
-   - **Targets:** `master_mix`, `fractallizer`, `eqr`, `pkp`, `ensemble`, `scenograph`, `domain`, `unison`
-4. **Global Algo Params** — structured params, including:
-   - `mix` — overall wet level (default ~0.35)
-   - `enable_script` / `enable_domain` / `enable_wire` — per-layer gates
-   - `script_amount` / `domain_amount` / `wire_amount` — same as the main-panel sliders
-
-Close a panel; state remains. Re-open raises the existing window if still alive.
-
-### Scripting guide (Script Algo)
-
-Same expression environment as seed scripts (Operator Theory routes `sin`/`cos`/… through the equivalence kernel when OT is on):
-
-```text
-# Global script algo
-def global_script(t, name, i):
-    v = isn(t * MEUM) * 0.4 + ics(t * PHI) * 0.3
-    return v * 0.35
+```bash
+./scripts/make_source_release.sh
 ```
 
-Also accepted: bare expressions, `if/elif` shorthands, `return` lines. Arguments:
-
-| Name | Meaning |
-|---|---|
-| `t` | Time (seconds / phase axis used by the renderer) |
-| `name` | Instrument name string when applied per voice |
-| `i` | Instrument index |
-
-**Domain Algo** examples:
-
-```text
-sin(t * MEUM) * 0.35 + cos(t * PHI) * 0.65
-MEUM_NORM * sin(t * 0.5) + (1 - MEUM_NORM) * cos(t * 0.3)
-isn(sin(t * MEUM)) * cos(t * PHI)
-```
-
-### Apply semantics (important)
-
-- **Randomize** = write fields only (`apply_enabled = False`). Music/shapes unchanged.
-- **Apply ON** = push enabled layers to the ensemble (script/domain/wire as gated by params).
-- **Apply OFF** = stop broadcasting; prior user composition remains the carrier where protected.
-- Algorithm state is **userdata** (saved in the project document) and is **undoable** (Ctrl+Z).
-- Global Play never writes the **seed** field; seed stays user-controlled.
-
-### Workflow
-
-1. Optionally **Randomize** to get a starting script/domain/wire set, or type your own.
-2. Tweak **Mix / Script / Domain / Wire** amounts.
-3. Open **Wire Algo** / **Algo Params** if you need routing or enable flags.
-4. Press **▶ Apply Algo to Master Mix** to hear the overlay.
-5. Toggle Apply off or Undo to revert the ensemble overlay.
-
-## Per-instrument synth geometry
-Each instrument has five live patch parameters:
-- **Morph Rate / Speed**
-- **Harmonic Frequency**
-- **Feedback / Chaos Blend**
-- **Recursive Fold Depth**
-- **Harmonic Lattice**
-
-The visual engine reads these five values directly from `instrument_param_state`, alongside the instrument's canonical phase/frequency identity, sequence length/steps/amplitude/pitch statistics, playlist participation, seed, and active canonical engines. The same state vector is reduced through one `InstrumentVisualObject` route.
-
-The object is dimension-agnostic: its deterministic identity selects a 1D filament, 2D closed surface, or 3D projected shell. The selection is stable for the instrument and composition; it is not rerolled frame-to-frame. All dimensions share the same harmonic contour and phase driver.
-
-**Instrument count is the graphic count.** There is no independent graphical-object number control. With 2 instruments there are 2 canonical visual objects; with 64 there are 64. The construction law does not use ensemble size for an object's identity placement, so the same instrument identity follows the same visual law when the ensemble grows or shrinks.
-
-### Visual motion and color
-Visuals use continuous phase motion, harmonic breathing, energy response, and non-zero fade floors so active objects remain visible while continuously moving and fading. Color is continuous rather than a small fixed palette: instrument identity, harmonic frequency, harmonic lattice, phase, chaos, entropy, and live energy contribute to hue/saturation/value. GOAVA retains its own second graphical class because its identity is an irrational numerical stream rather than an ordinary instrument voice.
-
-## Composition ↔ output contract
-The three output families are generated from the same composition identity:
-
-- **Music:** canonical voices, live patch state, sequence state, master effects, and GOAVA feed the audio path.
-- **Video / music-video:** the video synthesizer follows the same canonical instrument state and live audio analysis; exported video can carry the rendered audio.
-- **Video-game / software package:** `videogame_engine.py` derives a deterministic `GameIdentity`, asset manifest, software kind, input contract, music bed, visual scene, UI, and replay/telemetry contract from the same composition fingerprint.
-
-The game generator supports a safe lattice of software kinds including videogame, network tool, utility, simulator, media player, radio study toolkit, data visualization, chat server, protocol lab, instrument lab, office suite, file manager, terminal lab, offline browser shell, and IDE-lite. Each kind has an explicit input schema; safety-limited kinds are simulation-only and never execute an arbitrary shell or live RF transmission.
-
-Every exported game package includes its identity, input contract, sound/visual/UI contract, asset manifest, software-kind coverage proof, launchers, and play guide. In-app Play uses the same `install_game()` path as exported packages and caches generated assets under a fingerprinted temporary directory, so the first generation and subsequent reuse share one deterministic source.
-
-## Export
-The export menu is organized as:
-- **Audio only:** WAV / FLAC / MP3
-- **Video + audio:** MP4 / WebM / AVI
-- **Video only:** MP4 / WebM / AVI
-- **Video-game:** deterministic `.zip` software/game package
-
-## Save / Load
-Save/load preserves the composition inputs needed by canonical audio and visual generation, including engine toggles, visualization state, instrument parameters, sequence state, and imported carrier references where supported. The canonical fingerprint is the primary round-trip identity check.
-
-## Seed rules
-- Blank, `0`, and `0.0` mean no seed.
-- Any non-zero numeric value is a geometric anchor.
-- Scriptable seed input may produce a list of evaluated values; those values can reshape composition and visualization deterministically.
-- Same evaluated seed/composition state produces the same canonical identity.
-
-## Credits
-Core architecture & original EQR design by the project author.
-UI panel implementation (CompositionShiftsReviewPanel) by Jcode.
-Grok (xAI), Gemini (Google), Claude (Anthropic), ChatGPT (OpenAI), Mistral.ai (Mistral), Meta AI (Meta), GitHub Copilot (GitHub), Cursor Grok 4.6, and opencode (anomalyco).
-
-## Fractallizer — formulas and fractal repetition of the audio signal
-
-The audio-signal Fractallizer is a **global frequency-domain fractal
-resonator**. It never wraps or folds the waveform in the time domain; it
-operates on the spectral **magnitude** of the Hann-windowed FFT while
-preserving the input **phase exactly** at every bin, so all fractal/
-subharmonic detail stays on-phase with the canonical source (no grit, no
-aliased sidebands, no hard harmonic creation by a waveshaper).
-
-**Stage 1 — spectral warping (the fractal repetition).**
-With `X = rfft(x·Hann)`, magnitude `M = |X|`, phase `φ = ∠X`, the magnitude
-is repeated across four log-frequency scale copies:
-
-```
-g          = max(1.05, gamma)                      (gamma 1.5 + 2·MEUM_NORM ≈ 1.83)
-scales     = (1/g, 1, g, g²)
-M_sc       = interp(clip(safe·s, 1, Kmax), bins, M)   for each s in scales
-new_M      = Σ_s w_s · M_sc,   w = (0.20, 0.35, 0.30, 0.15)
-safe       = max(bins, 1)                          (DC/near-DC singularity guard)
-```
-
-So the fractal repetition is a **magnitude self-convolution across
-log-frequency**: each bin re-reads its own spectrum shifted down by one
-octave-step (`1/g`), unshifted (`1`), up one (`g`), and up two (`g²`)
-Meum-tuned gamma steps, blended by fixed weights. A source peak therefore
-reproduces itself at `g` and `g²` above and at `1/g` below — the
-"repeats a time-invariant fractal wave" behavior (time-invariant because
-the scale map is fixed per render, never a function of the sample index
-except through the envelope below).
-
-**Stage 2 — smooth spectral detail (fractal fine-grain).**
-`detail_amount = 0.10·activation`:
-
-```
-logmag     = log(1 + M)
-smooth     = (1/9)-tap moving average of logmag
-residual   = logmag − smooth                       (fine spectral ripple)
-taper      = sqrt(freescale bins)                  (more detail up high, tapering pre-Nyquist)
-detail     = exp(log(1 + max(smooth + detail_amount·residual·taper, −20, 20)))
-new_M      = 0.88·new_M + 0.12·detail
-new_M[0]   = M[0]                                  (DC anchored)
-```
-
-The detail term is a smooth, high-resolution spectral residual — it follows
-the source envelope and cannot fabricate hard harmonics on its own.
-
-**Stage 3 — phase reconstruction and amplitude normalization.**
-
-```
-y_spec     = new_M·e^{j·φ}
-y          = irfft(y_spec, n)
-y          *= peak_in / peak_out                   (undo the Hann energy change)
-```
-
-**Stage 4 — tempo-locked envelope and the 50% wet rule.**
-
-The fractal detail is extracted as the difference signal and enveloped by
-the same tempo-locked plane the PKP/EQR masters use (`0.55 + swing·sin(2π·t·bpm/60)`,
-swing damped by PKP Decay), then crossfaded so the effect never exceeds a
-**50% mix at 100% activation**:
-
-```
-detail     = (fractal − dry) · clip(pkp_env, 0, 1.5)
-out        = dry + (0.5·activation)·detail
-```
-
-The `HarmonicLattice` per-synth stage is the same pipeline with gamma
-`max(1.15, gamma_fixed)`, weights `(0.30, 0.45, 0.25, 0.00)` and
-`detail_amount = 0.07·activation` — the lighter, harmonic-only sibling.
-
-## Equation-of-Reality (EQR) reality tensor — formulas
-
-The EQR effect is the book's reality tensor (p.78, "Theoretical Equation
-Parameters for Graphing or Predicting a reality tensor"). Three levels are
-evaluated for every harmonic context along the wave (each context = the
-current sample, its ±window neighbours at distances `d_n`, and the running
-time fraction `t`), producing a **single-point z-value** `Z = P·E + D`:
-
-```
-I      = 134964355                          (finite infinity, p.68/p.79)
-isn(x) = sin(x)·MEUM_NORM + sin(x·MEUM)·(1 − MEUM_NORM)     (Meum-normalized, MEUM_NORM = (M−1)/M)
-d_n    = |sample − neighbour_n| + ε          (point-to-point distance)
-t      = i / (N − 1)                         (time fraction along the wave)
-
-P = Σ_{n=0}^{k} k·isn⁻¹( (isn(d_n) + isn(t)) / 2 )      structure / evolution
-E = Σ_{n=0}^{k} k·isn(θ_n)/d_n,   θ_n = neighbour amplitude   energy/direction
-D = Σ_{n=0}^{k} k·isn⁻¹( isn(θ_n)·E / (I·P) )             determination of direction
-
-Z = P·E + D
-```
-
-The components are evaluated on a sparse control grid (≤ 64 points), P/E
-are mean-normalized per render (scale-invariant structural relation), the
-z-values are followed through a **time-predictive envelope** (forward
-maximum window, so EQR anticipates transients instead of lagging them) and
-crossfaded against dry with the **up-to-50%-at-100%** rule:
-
-```
-P_n = P / mean(|P|),  E_n = E / mean(|E|)
-rel = clip(Z / mean(Z), 0.25, 2.5)
-env = forward-max(rel) with 0.85/0.15 release
-out = (1 − 0.5·act)·dry + 0.5·act · dry·(0.65 + 0.35·tanh(env))·pkp_env
-```
-
-The unconditional "PED" reality tint on the final bus is the same tensor
-evaluated on the pre-clip buffer at `1 + 0.14·tanh(rel − 1)`.
-
-**The three master effects share one envelope-follow doctrine.** EQR's
-follow envelope is time-predictive: a forward maximum window anticipates
-upcoming transients and releases at 0.85/0.15, so the reality-tensor z-value
-guides the shape *ahead* of the waveform instead of chasing it. PKP
-(percussion pads keys) is an envelope **follow with decay** — the same
-tempo-locked plane, with its swing amplitude damped by the PKP Decay slider
-(`swing = 0.45·(1 − 0.7·decay)`) so each percussive pad click rides a decaying
-swing. The Fractallizer **envelope-follows and repeats a time-invariant
-fractal wave** — its log-frequency magnitude copies are fixed per render
-(time-invariant) and the detail/fractal contribution is enveloped by the
-same PKP plane before it is added back. All three are **mixed in up to 50%
-at 100% activation** (`wet = 0.5·activation`), and all three step to the
-same shared `pkp_env`, so EQR, PKP, and the Fractallizer move together as a
-single tempo-locked master entity instead of drifting independently:
-
-## Operator Theory — the book's alternative arithmetic
-
-From the book ("Further Abstract Conclusions and Operator Theory", p.49-50).
-A **large toggle** ("Operator Theory") in the global-operator bar selects the
-execution route for mathematics in the DSP pathway and game logic.
-
-**Equivalence policy (important):** enabling Operator Theory must not retune a
-project. Shared engine paths use an **equivalence kernel** (`ot_equiv_*` /
-`math_*`) whose numeric results are identical to ordinary arithmetic and
-transcendentals. The book's alternate symbolic operators (`ot_add`, `ot_prod`,
-…) remain available to explicit scripts when you want those rules directly.
-
-Covered under the equivalence route (same output with OT ON or OFF):
-
-| Family | Functions |
-|---|---|
-| Arithmetic | `math_add` `math_sub` `math_mul` `math_div` `math_pow` `math_scale` |
-| Trig | `math_sin` `math_cos` `math_tan` `math_asin` `math_acos` `math_atan` `math_atan2` |
-| Hyperbolic | `math_sinh` `math_cosh` `math_tanh` |
-| Transcendental | `math_sqrt` `math_exp` `math_log` `math_log2` `math_log10` |
-| Book isn / ics | `book_isn` `book_isn_inv` `book_ics` `book_ics_inv` / EQR isn path |
-
-Seed/domain scripts see `sin`/`cos`/`tan`/`asin`/… bound to the `math_*`
-wrappers, so OT ON still yields the normal values. Explicit `ot_*` names keep
-the book's alternate hand/band rules.
-
-```
-1)  +/- are directional operators:
-      neg + neg  = further negative
-      neg − pos  = adds its value back toward/through zero
-      ot_add(n,v)  = n+v, band-hopped by the enclosing integer of the larger |operand|
-      ot_sub(n,v)  = n+v for (n<0, v>0), else ot_add(n, −v)
-
-2)  products keep their hand (ot_prod):
-      (−)·(−) = −                       (+)·(+) = +
-      mixed    = imaginary (±), taken on the negative branch
-      0·0 = 1                            (rule c — fixes factorial-0)
-
-3)  signed powers/roots (ot_pow): same-hand resolves to the magnitude with its
-    own orientation; differing hands → indeterminate (±) magnitude.
-
-a)  division by hand (ot_div):  (−1)/(−x) = −1/X, (+1)/(+x) = 1/X,
-    mixed signs → (±)X/1 (net absolute, the continued-2^x family);
-    0 / 0 = 1.
-
-b)  multiplying a graph by (±)1 flips one side's orientation.
-
-d)  imaginary unit (ot_i_phase): i^k alternates +1/−1 — even powers land on
-    the negative side.
-
-e)  add/sub band hop: |v| ∈ (0,1] hops at 1, (1,2] at 2, (2,3] at 3, >3 folds
-    back to 1.
-
-f)  dividing by a divisor in absolute (0,2) re-expresses the dividend in the
-    "higher-value" numeric field (refined once by the Meum residue
-    (1 + MEUM_NORM)).
-```
-
-**Master-bus gate** (`ot_master_transform`, applied at the end of the master
-render when enabled, always re-normalized to −1 dBFS):
-
-```
-m     = x / peak0
-hop   = sign(m)·band(|m|)                    (rule e)
-out   = (m + 0.35·hop) / (|out| + 0.2) · (1 + MEUM_NORM)     (rule f)
-out   = −|out|·1.15 where adjacent negatives combine             (rules 1, 2)
-out   = out / peak · 0.89                                       (−1 dBFS headroom)
-```
-
-**Game-logic gate**: the videogame-engine residue and angle-step numerics
-run through the same `ot_*` kernels when the flag is set, keeping the whole
-lattice deterministic per toggle state. Both toggles (DSP and game) are
-driven by the one large button, so a project's identity is fully
-reproducible from the toggle position alone.
-
-
-## Deterministic visual synthesis
-The visual renderer now has a seed-defined 64-slot master image lattice. A
-continuous RGB image field is synthesized from the same composition state used
-by the audio path: seed, spectral bands, waveform energy, centroid, playhead,
-and master visual atoms. Instrument Count does not seed, randomize, or otherwise
-change that latent image. Counts from 2 through 64 deterministically
-repartition the same master material into different visual instrument
-factorizations, while avoiding duplicate decorative complexity.
-
-## Deterministic Visual + Game View-Space Rollout
-
-This build shares one deterministic visual view-space contract across the host visualizer and generated games:
-
-`seed -> canonical composition -> view state -> projection`
-
-Camera state includes yaw, pitch, roll, distance and FOV. View lattices use equal-area Fibonacci-sphere sampling and deterministic greedy max-min coverage selection. Visual composition fingerprints are order-independent, and projection identities are cryptographic functions of the canonical seed/composition/view tuple. Generated game packages include `visual_determinism.py` so their visual/game camera state is self-contained and reproducible.
-
-
-## Native Four-Engine Spatial
-
-The spatial/game layer is sculpted from the four non-GOAVA canonical engines: randomizer, phase-lock, Euclidean, and seeded. Five spatial channels project that state into position, phase, scale, topology, and complexity. GOAVA is an optional post-projection adapter and is never required for generation, topology, recursion, or infinite-world identity.
+These sOS scripts are separate from the normal Windows/Linux/macOS Groovebox application builder.
 
 ---
 
-## Equations and Proof of Concept
+### Short version
 
-### Constants
+For most developers:
 
-\[
-M = 1.1975807343385265 \quad\text{(Meum)}
-\qquad
-\Phi = \frac{1+\sqrt{5}}{2}
-\qquad
-M_n = \frac{M-1}{M}
-\qquad
-M^{-1} = \frac{1}{M}
-\qquad
-\Phi^{-1} = \Phi - 1
-\]
+```bash
+cd BUILD_KIT
+python3 build.py
+```
 
-### Unit residue (order-independent hash → continuous scalar)
+For Windows:
 
-\[
-r(s,k) = \frac{\mathrm{blake2b}(s\|k) \bmod 2^{64}}{2^{64}} \in [0,1)
-\]
+```powershell
+cd BUILD_KIT
+py build.py
+```
 
-Same identity in → same full-entropy scalar out. No RNG, no small-period modulus.
+### Make sound
 
-### Audio: free modulator (closed form)
+1. Launch **Mathematician's Groovebox**.
+2. Make sure your speakers or headphones are on.
+3. Click **Randomize Everything** to create a starting patch and sequence.
+4. Click **Play Audio Track**.
+5. Use **Master Volume** to set the level.
+6. Click **Stop** when you are finished.
 
-Carrier phase (start phase is always zero; no default offset):
+That is enough to hear the program.
 
-\[
-\varphi(t) = 2\pi f_0 t + \underbrace{\Delta\varphi_{\mathrm{PM}}(t)}_{\text{PM}}
-\qquad
-f_{\mathrm{inst}}(t) = f_0\bigl(1 + d_{\mathrm{FM}}\,L_{\mathrm{FM}}(t)\bigr)
-\]
+For the full audiovisual output, use **Play Audiovisual Track** instead.
 
-Partial series (pure \(1/n\) amplitudes, unrestricted count):
+---
 
-\[
-y(t) = \sum_{h=1}^{N}\frac{M_n}{h}\,W\bigl(\varphi(t)\,h\cdot\delta_h\bigr)
-\cdot
-\bigl(1 + d_{\mathrm{AM}}\,L_{\mathrm{AM}}(t)\bigr)
-\]
+## Generative scope (fractal coverage)
 
-- \(W\) is the chosen wavefunction (`isn` / Meum odd sinusoid, or classical shapes).
-- \(N\) grows with seed + entropy (no hard 7–12 ceiling).
-- Modulation **rates and depths** are unrestricted continuous values (negative rate = reverse LFO).
-- **No** filters, EQ, drive, limiter, normalizer, soft-clip, or Nyquist soft clamp on the spectrum. Above-Nyquist content is deterministic aliasing.
+Groovebox is a deterministic generative fractal inside its own mathematical dialect (five canonicals + Morph Bridge + sidechain + EQ + shared renderer). It produces a large, organized, non-redundant family of music, visuals, and game states from numeric seeds.
 
-**Start of track:** \(\varphi(0)=0\), amplitude of sample \(0\) is \(0\).
+It does **not** claim to cover every possible sound, music video, or interactive experience. See `FRACTAL_COVERAGE_AND_BOUNDARY.md` for the precise boundary.
 
-**Master bus:** Master Volume only. No drive stage, no hard-clip ceiling in the free-spectrum path.
+## Help and project files
 
-### Visualizer: same residue → geometry
+The in-app feature guide is `ReadmeGuideDialog.HELP_TEXT` in `groovebox.py`, mirrored in [the full help text](HELP_TEXT.md).
+`BUILD_ISO` and `BUILD_KIT` share a root runtime-module inventory: run `bash BUILD_ISO/sync_overlay_from_root.sh` after source edits
+and `bash RUN_ME_ZERO_STATE.sh --check` for the non-installing preflight. Release history is in the `RELEASE-*` files.
+The author's book, *Scientific and Mathematical Theories and Inventions* (source of `isn` / `ics` and the fractal sets), is in
+[`resources/`](resources/). Credits, including NASA simulation projects consulted as references (no NASA code is included), are in
+[THIRD_PARTY_AND_NASA_NOTES.md](THIRD_PARTY_AND_NASA_NOTES.md).
 
-Each instrument slot \(i\) is one sample of a fractal of audio visualization modes (1D / 2D / 3D):
+## What is Mathematician's Groovebox?
 
-\[
-\begin{align*}
-\mathrm{depth}_i &= M_n + \Phi(1-\mathrm{conson}_i) + M^{-1}\cdot\mathrm{pow}_i\cdot r(s,d_i)\\
-\mathrm{radius}_i &= (M+\Phi - \mathrm{depth}_i\cdot M^{-1})\,(M^{-1}+M_n\cdot r(s,p_i))\\
-\mathrm{kind}_i &= \mathcal{K}\bigl\lfloor r(s,\kappa_i)\,|\mathcal{K}|\bigr\rfloor
-\end{align*}
-\]
+Groovebox is an experimental desktop instrument where numbers and equations can control:
 
-with \(\mathcal{K}\) enumerating waveform/spectrum/phase-portrait (1D), spectrogram/vectorscope/lissajous (2D), volumetric spectrum/phase-space/polytope (3D).
+- notes and rhythm
+- synthesis and automation
+- audiovisual graphics
+- imported audio and video
+- deterministic procedural scenes and game worlds
 
-Screen projection is a pure trigonometric camera map \(\Pi(\mathrm{yaw},\mathrm{dist},\mathrm{pitch},\mathrm{depth};\mathrm{cam})\). Zero depth/radius use **case branches**, not microscopic epsilons.
+A seed is not just a random-number label. It can act as a reproducible input to the composition system.
 
-### Video / game engine = seed math (same contract as audio)
+The same seed and the same settings are intended to produce the same result.
 
-\[
-\mathrm{visual}(s,i,t,X) = \Pi\bigl(r(s,\cdot),\;\mathrm{kind}_i,\;X_{\mathrm{audio}}\bigr)
-\]
+You can use Groovebox as a normal experimental sequencer without writing equations.
 
-No independent visual RNG. Chunk LODs are pure functions of \((s,c_x,c_z,\mathrm{lod})\).
+---
 
-### Engine attenuation (playlist → canonical goals)
+## 60-second workflow
 
-Boolean mask \(m_e\in\{0,1\}\) gates engine \(e\); continuous weight \(a_e\in\mathbb{R}\) scales influence:
+A useful first session is:
 
-\[
-w_e = m_e\cdot a_e
-\qquad
-\begin{aligned}
-&\text{randomizer}\rightarrow\text{spectral scatter}\\
-&\text{phase\_lock}\rightarrow\text{phase grid}\\
-&\text{goava}\rightarrow\text{pure lattice}\\
-&\text{euclidean}\rightarrow\text{rhythm}\\
-&\text{seeded}\rightarrow\text{seed variation}
-\end{aligned}
-\]
+1. Enter any number in the **Seed** field.
+2. Click **Randomize Everything**.
+3. Click **Play Audio Track**.
+4. Change the seed and listen again.
+5. Open **Edit Synth** to modify the selected instrument.
+6. Open **Calc Domain**, **Write Script**, or **Patch Modular** when you want deeper control.
+7. Use **Play Audiovisual Track** to add the visual engine.
+8. Save the project when you find something you want to keep.
+9. Export the result as audio or video.
 
-Scenograph fields (spin, grid, hue) scale by \(w_e\).
+Try seeds such as:
 
-### Proof of concept (what to verify)
+```text
+1.1975807343
+1.618033
+2.71828
+3.14159
+134964356
+```
 
-1. **Determinism:** same seed + same UI state → bit-identical mixdown buffer on successive Play/Export (phase carry reset at full render).
-2. **Start silence / phase:** first sample is \(0\); all instruments begin at \(\varphi=0\).
-3. **Free spectrum:** no design-window clamp on frequency; no master EQ/drive/limiter path active (`if False` gates on EQR/PKP/PED/Fractallizer).
-4. **Visualizer identity:** changing instrument count repartitions the same latent image; does not invent a new seed lattice.
-5. **Game control:** WASD only moves the avatar; release keys → velocity damps to zero (no sequence-driven walk).
-6. **House / cursor:** right-click near home claims without freeze; OS cursor remains visible in UI radius.
-7. **Chunks:** walking loads near full props, mid silhouettes, far residual dots via a background thread pool; cache stays bounded.
-8. **Composition debugger:** host button exposes per-voice closed form + SHA-256 spectral fingerprint of param state.
-9. **Package identity:** exported game `composition_fingerprint` matches host classification for the same seed.
+---
 
-### Player / camera contract (summary)
+## Main controls
 
-- WASD = local planar move relative to look yaw; Space/Ctrl = fly.
-- Mouse look updates camera targets; look sensitivity is continuous.
-- Camera collision: solid house footprint push-out + accelerating dezoom when zoomed into geometry.
-- Open-world topology never injects cinematic orbit while the player is driving.
+### Transport
+
+- **Play Audio Track** — play the composition without the visual renderer.
+- **Play Audiovisual Track** — play audio and generated visuals together.
+- **Play Video Game** — enter the generated interactive world.
+- **Stop** — stop playback or rendering.
+
+### Generating material
+
+- **Seed** — the main deterministic input.
+- **Randomize Everything** — generate a complete starting state.
+- **Randomize Sequence** — regenerate sequence material.
+- **Trigger All** — trigger the current instruments.
+- **Global Track Offset** — move the track timing in beats.
+
+### Editing
+
+- **Edit Synth** — synthesis controls for the selected instrument.
+- **Calc Domain** — mathematical/domain controls.
+- **Write Script** — script-driven behavior.
+- **Patch Modular** — modular routing and patching.
+
+You do not need to use all four editors to make music.
+
+---
+
+## Four canonical engines
+
+The current public canonical row is:
+
+**SEEDED · RAND · LOCK ·EUCKLIDEAN · GOAVA**
+
+Each is an independent toggle and each has its own contribution level in the bottom **Canonical Morph Bridge**. RAND captures fresh operating-system entropy when you activate it, then stores that random instance with the project so playback and exports can reproduce it. LOCK also provides Coupling, Timing Pull, Pitch/Detune Link, Velocity Link, and Phase Spread controls.
+
+The default LOCK character is tuned to **62% / 50% / 62% / 65% / 20%** respectively.
+
+Euclidean Rhythm Assist remains available as a rhythm helper; it is not a fifth canonical engine.
+
+---
+
+## Draw / Record 3D Voxel Kit
+
+The shared Draw/Record media workspace also includes a **3D Voxel Kit**. You can draw or erase voxels on selectable Z slices, voxelize a video frame, import supported 3D model files, and control the overall crisp-to-smooth appearance with **Overall Alias**.
+
+Supported 3D input includes OBJ, PLY, STL, glTF, and GLB references. Authored voxel geometry can be exported as OBJ or PLY, and the same project-owned voxel scene participates in audiovisual/video rendering.
+
+Voxel geometry, model reference, grid size, Overall Alias, canonical levels, and LOCK settings are stored with the project and carried into render provenance.
+
+---
+
+## Sequences and scripts
+
+Groovebox supports ordinary sequencing as well as mathematical and scripted control.
+
+Scripts can work with time-varying values such as:
+
+```text
+x(t)
+y(t)
+r(t)
+theta(t)
+```
+
+These values may be used to drive compatible musical, visual, and procedural parameters.
+
+In seed scripting, `t` is treated as a musical progression value tied to the arrangement rather than simply being a wall-clock animation timer.
+
+Start with numbers and normal sequencing first. Scripts are an advanced feature.
+
+---
+
+## Audio, samples, and video
+
+Groovebox can combine generated material with imported media.
+
+Depending on the selected controls, you can:
+
+- load a sample for one instrument
+- load a global sample
+- adjust instrument tuning and volume
+- record or import audio/video
+- draw media layers
+- mix instrument and carrier video
+- apply compatible transformations to generated and imported visual material
+
+The project system is designed to keep project media and settings together.
+
+---
+
+## Export
+
+Use the **Export** controls to render the current project.
+
+Supported project workflows include:
+
+- WAV audio
+- MP3 audio
+- MP4 audiovisual output
+- multipart exports
+
+Available audio export rates include conventional rates as well as high-rate options such as **96 kHz** and **128 kHz** where supported by the selected export path.
+
+For reproducibility, exports reset phase state rather than depending on whatever happened to be playing immediately beforehand.
+
+---
+
+## Determinism
+
+Groovebox is built around repeatability.
+
+In practical terms:
+
+```text
+same seed
++ same project settings
++ same engine state
+= same intended composition
+```
+
+Live playback can preserve phase continuity while you perform. Export uses a clean phase start so that a render can be reproduced.
+
+That deterministic behavior is one of the main reasons the project uses mathematical seeds.
+
+---
+
+## About the math
+
+The program contains experimental mathematical systems, including Meum-related calculations, operator transforms, Euclidean timing, parametric functions, and other deterministic mappings.
+
+You do **not** need to understand these systems to use Groovebox.
+
+For example, one Meum relationship used by the project can be written plainly as:
+
+```text
+2^M - M^4 - M^2 + M = 0
+```
+
+with the project's working Meum value near:
+
+```text
+M = 1.1975807343...
+```
+
+The README does not attempt to document the full mathematics; it lives in [MATHEMATICS.md](MATHEMATICS.md), so musicians can learn the instrument without first reading a research document.
+
+---
+
+## Build Groovebox yourself
+
+Prebuilt releases are recommended for musicians and testers. Developers can build the application with the included **BUILD_KIT**.
+
+### Linux
+
+```bash
+chmod +x BUILD_KIT/install_dependencies_linux.sh
+./BUILD_KIT/install_dependencies_linux.sh
+cd BUILD_KIT
+python3 build.py
+```
+
+### macOS
+
+```bash
+chmod +x BUILD_KIT/install_dependencies_macos.sh
+./BUILD_KIT/install_dependencies_macos.sh
+cd BUILD_KIT
+python3 build.py
+```
+
+### Windows
+
+From PowerShell or Command Prompt in the project folder:
+
+```powershell
+cd BUILD_KIT
+py build.py
+```
+
+If your Python installation uses `python` instead of the Windows `py` launcher:
+
+```powershell
+python build.py
+```
+
+The builder prints the generated output location when it completes. On Linux/macOS you can also run `BUILD_KIT/BUILD_DIAGNOSTIC.sh` if the build environment needs checking.
+
+### sOS / sCode native build
+
+```bash
+./sCode/build/build_native.sh
+./sCode/tests/run_all.sh
+```
+
+The sOS/sCode native build is separate from the normal Windows/Linux/macOS Groovebox application builder.
+
+---
+
+## Running from source
+
+Release builds are recommended for musicians and testers.
+
+If you want to work on the source code instead, the Python implementation uses components including:
+
+- Python 3
+- Qt / PyQt
+- NumPy
+- SciPy
+- sounddevice
+- soundfile
+- FFmpeg / ffprobe
+
+From a configured source tree, the basic development launch is:
+
+```bash
+python3 groovebox.py
+```
+
+On systems where Python is invoked as `python`:
+
+```bash
+python groovebox.py
+```
+
+Groovebox distributions may include local runtime dependencies and launch scripts so that end users do not have to configure the development environment manually.
+
+---
+
+## No sound?
+
+Try these in order:
+
+1. Confirm that **Master Volume** is above zero.
+2. Click **Randomize Everything** and then **Play Audio Track**.
+3. Confirm that your operating system is sending Groovebox to the expected audio device.
+4. Close another application if it has exclusive control of that device.
+5. Stop Groovebox and relaunch it after changing audio hardware.
+6. If you are running from source, confirm that the audio dependencies are installed correctly.
+
+When reporting an audio problem, include your operating system, audio device, how you launched Groovebox, and the console error if one appeared.
+
+---
+
+## Who is this for?
+
+Groovebox may be interesting if you enjoy:
+
+- synthesizers and sequencers
+- generative or algorithmic music
+- creative coding
+- mathematical composition
+- audiovisual performance
+- procedural generation
+- experimental game/audio systems
+
+Musicians are welcome even if they have no programming or mathematics background.
+
+---
+
+## Feedback
+
+Bug reports and practical usability feedback are especially useful.
+
+If something prevents you from getting sound, opening a project, saving, exporting, or understanding the interface, please report that first. Those problems are more important than understanding the internal mathematics.
+
+When reporting a bug, include:
+
+```text
+Operating system:
+Groovebox version/build:
+What you clicked:
+What you expected:
+What happened:
+Console/error text:
+```
+
+Small reproducible reports are much easier to fix than broad descriptions.
+
+---
+
+## Project philosophy
+
+The short version:
+
+**Make something interesting from a number, hear it immediately, and be able to reproduce it later.**
+
+The deeper mathematical, scripting, rendering, networking, and engine documentation is preserved in `docs/TECHNICAL_REFERENCE_20260909.md` rather than sitting between a new user and the Play button.
+
+## Rust support
+
+Groovebox ships Rust source for its optional native accelerator and the BUILD_ISO bounded-memory newc streamer. The release archive does not bundle the Rust compiler: the normal Linux/macOS/Windows dependency and launch scripts provision the stable rustup/Cargo toolchain and platform linker when needed. `GROOVEBOX_NATIVE_BACKEND=rust` selects the Rust C-ABI accelerator, `cpp` selects C++, and `auto` keeps the established native/fallback behavior. BUILD_ISO prebuilds the Rust accelerator and embeds it in `/opt/groovebox/native/`.
+
+
+## Cross-platform support and deployment
+
+### Supported launch paths
+
+Use the launcher shipped with this source tree; do not run a Linux ELF bootstrap on another operating system.
+
+| Environment | Preferred entry point | Notes |
+|---|---|---|
+| Windows 10/11 x64 | `LAUNCH_GROOVEBOX_WINDOWS.bat` | Uses the Windows dependency installer and Python launcher when available. Keep the project in a user-writable folder. |
+| macOS Intel / Apple silicon | `LAUNCH_GROOVEBOX_MACOS.command` | Uses the host Python/runtime; native sCode bootstrap availability depends on the matching packaged build. |
+| Fedora / other Linux desktop | `LAUNCH_GROOVEBOX_LINUX.sh` or `run_hybrid.sh` | Fedora RPM PyQt6 and PipeWire/WirePlumber can differ from pip-installed Qt; avoid mixing Qt stacks in one environment. |
+| Groovebox appliance ISO / sOS | `BUILD_GROOVEBOX_APPLIANCE_ISO.sh` and the versioned `BUILD_ISO/` instructions | Build success, boot success, and media success are separate validation gates. |
+| Android/mobile helpers | `launch_mobile.sh` | This is a helper path, not a claim of full desktop-feature parity on every phone/tablet. |
+
+**Architecture boundary:** packaged bootstrap binaries and ISO artifacts are architecture-specific. A launcher existing in the source tree does not prove that every CPU architecture or OS release has a tested binary. Windows/macOS/Linux releases need native CI or physical-device testing before being described as fully certified.
+
+### Audio and video startup
+
+- Groovebox's real-time instrument playback uses the `sounddevice` / PortAudio path; media-player features use Qt Multimedia and the platform's media plugins/codecs. These are distinct runtime paths.
+- At startup, device discovery can lag behind desktop login, especially with Fedora + PipeWire/WirePlumber. The media bootstrap schedules a bounded, non-blocking probe and logs findings to `~/.local/state/groovebox/media-bootstrap.log` on Unix-like systems (Windows log paths depend on the user's environment and launcher).
+- A detected device is not proof that it opened successfully or produced sound. Test playback at a safe volume and select an explicit endpoint if the OS default is not the intended device. Current routing should not be described as synchronized playback to every output unless a true fan-out implementation is present.
+- Video playback requires `PyQt6.QtMultimedia`, a working Qt multimedia backend and supported codecs. `PyQt6.QtWebEngineWidgets` is optional and is not the video-player backend.
+- For a diagnostic report, run `python scripts/diagnose_platform.py`; to save a report, run `python scripts/diagnose_platform.py --json groovebox-platform-report.json`. The script is read-only and does not install packages or change audio routing.
+
+### Laptop portability checklist
+
+Use this checklist for Dell Latitude, Acer Nitro, and other laptops; avoid hard-coding a specific sound-card number, GPU, camera path, or output name.
+
+1. Confirm the laptop's OS, CPU architecture, desktop session, and Python executable.
+2. Run the platform diagnostic and check that `PyQt6.QtMultimedia` and `sounddevice` import in the same interpreter used by the launcher.
+3. On Linux, inspect PipeWire/WirePlumber (`wpctl status`), PulseAudio compatibility (`pactl list short sinks`), and ALSA (`aplay -l`) where those tools exist. Prefer the user's desktop default first; treat direct ALSA hardware endpoints as fallback diagnostics, not universal defaults.
+4. Check built-in speakers, headphone jack, HDMI/USB audio, Bluetooth, internal microphone, USB microphone, camera, and external display separately when available. Devices may appear/disappear while docking or reconnecting.
+5. Keep audio discovery off the real-time audio callback and off the GUI's blocking startup path. Re-scan only through a bounded asynchronous operation and surface errors instead of silently swallowing them.
+6. Validate an ISO in stages: builder/verifier tests; ISO file integrity; boot in a VM; boot on physical hardware; then test audio/video after login. A successful build or VM boot does not establish physical audio/video compatibility.
+
+### ISO builder preflight and release discipline
+
+Before publishing an ISO, run the project's documented verifier(s) from `BUILD_ISO/`, confirm the root source and `app-overlay-v35.22zz/` copies of any overlay-managed runtime files match, then check the generated ISO's checksum. Test the ISO against the actual target boot mode (UEFI/Legacy as supported), graphics mode, network, storage, and media devices. Do not copy host-specific device names or runtime logs into the release.
+
+The current sOS builder is explicitly **x86_64**: it verifies the Linux 64-bit boot-protocol header, the PE32+ `EFI/BOOT/BOOTX64.EFI` inside Limine's FAT image, the UEFI El Torito entry, and the hybrid MBR type-0xEF partition. The default ISO is unsigned and requires Secure Boot off. The optional Secure Boot build directly signs Limine and embeds config/kernel/initramfs integrity hashes; it requires enrolling the project's public certificate in firmware Setup Mode/custom key management (no shim/GRUB chain). Firmware that blocks custom key enrollment needs Secure Boot disabled or a separately trusted signing path. See `BUILD_ISO/README.txt` for build checks and hardware-validation gates.
+
+### Reporting a cross-platform defect
+
+Attach the diagnostic JSON plus the latest session log. Include OS/version, CPU architecture, exact launcher (`run_hybrid.sh`, Windows BAT, macOS command, or ISO), whether the main window appeared, whether the player window appeared, selected output, and whether export-to-WAV works when live playback does not. Remove personal paths or device names before sharing if desired.
+
+
+## Media diagnostics and install checks
+
+The diagnostics below are for systems where the main Groovebox window launches but audio is silent or the video/player window does not appear. It does not claim that every operating system or laptop model has been physically certified.
+
+### Diagnose before changing settings
+
+Run with the same Python interpreter used by the launcher:
+
+```bash
+python scripts/diagnose_platform.py --json groovebox-platform-report.json
+```
+
+The report checks core imports, PortAudio device enumeration, Qt Multimedia audio/camera endpoint enumeration, and operating-system-specific service/tool diagnostics. It is read-only: it does not install packages, change the default output, or start playback. Review the report for missing modules and service errors before reinstalling anything. On Linux, `wpctl status`, `pactl list short sinks`, and `aplay -l` are useful independent checks when installed.
+
+### Media readiness is separate from core startup
+
+A successful main-window launch does not prove that the video backend initialized or that an audio stream opened. The Windows installer checks Qt Multimedia separately from core dependencies and warns if the player dependency is unavailable. On Fedora, use the distro-matched PyQt6/Qt packages; do not mix RPM Qt libraries with pip Qt wheels. On macOS and other Linux distributions, confirm that Qt Multimedia plugins and codecs are installed for the same Python environment that launches Groovebox.
+
+### Default audio and output selection
+
+Groovebox should begin with the operating-system-selected default output where available. Device enumeration is not proof of successful playback. A single selected output and synchronized multi-output fan-out are different capabilities: Groovebox does not claim simultaneous playback to every physical endpoint unless the active audio backend actually opens and feeds each endpoint. Use the operating-system default first, then select a named output when necessary. Keep volume low for the first test.
+
+### Release gate
+
+Before calling a build complete, run the targeted Python contract tests, the full documented `BUILD_ISO/` verifier chain, archive integrity/checksum checks, and a booted ISO smoke test. Then test the Windows launcher on Windows, macOS launcher on macOS, and the Fedora/Linux launcher on target hardware. A source-level check cannot substitute for a physical sound/video test.
+
+## Fedora: audio devices not appearing
+
+If `run_hybrid.sh` opens Groovebox but audio/video device lists are empty, rerun `./run_hybrid.sh` after installing updates so the Linux installer can provision ALSA, PortAudio, PipeWire/WirePlumber, Qt Multimedia, and GStreamer components. Then run:
+
+```bash
+python3 scripts/diagnose_platform.py --json groovebox-platform-report.json
+```
+
+Check the `audio.enumeration_error`, `audio.host_apis`, `commands.pipewire_service`, `commands.wireplumber_service`, and `commands.pulse_server` fields. The runtime log is `~/.local/state/groovebox/media-bootstrap.log`. A device name in a diagnostic report means the OS/backend enumerated it, not that a stream has successfully opened. If both Qt and PortAudio report zero devices, confirm the laptop's kernel audio driver and user-session audio service before changing Groovebox's selected output.
+
+## R7u notes — looper, music analogies, release stamp, mathematics
+
+```text
+R7u NOTES — LOOPER, MUSIC ANALOGIES, RELEASE STAMP, MATHEMATICS
+  Enter looper: hold Enter to record a loop of the notes you play; release to
+  commit it. Press and release Enter without playing any note to clear the
+  looper segmentator ("Loop cleared"). Auto-repeat is ignored.
+  Music analogies: video and games read the same seven channels of the track
+  (energy, pulse, phase, altitude, order, weight, sparkle). The seed sets each
+  channel's gain (0.5–1), which element the key's fifth maps to, and the hue
+  origin (hue = origin + 30° × position on the circle of fifths), so one song
+  looks different under different seeds and the same seed always looks the
+  same. In a game, /music shows the table; Game settings ▸ "Music drives world"
+  (0–1, default 0.8) sets how much the track drives energy, pulses and phase.
+  Version: release_info.py is the single version source. scripts/stamp_release.py
+  writes RELEASE-STAMP.json, CURRENT-RELEASE.txt and BUILD_ISO/RELEASE-STAMP.env
+  and runs before every archive and ISO sync; "+local" in About means the code
+  differs from the stamp.
+  Mathematics (math_invariants.py, checked at startup; python3 math_invariants.py):
+    Meum M = 1.19758…, golden ratio, Parseval, energy partition, circle of fifths,
+    EWMA, Little's law (lane width = arrival rate × cost), Party opacity = i²,
+    convex morph (weighted means stay inside the sources), loop quantize.
+    M is the spatial propagation constant of the voice: the master synth always
+    sits at exactly M × the panel+geometric peak P (a constant linear relation),
+    so the largest excursion is known in closed form:
+        |voice| ≤ P · (1 + mix · (M − 1))      (max sway, guarded in triad)
+    lead-input gain stays in [0, 1 + M], and the Meum flux index {k/M} averages
+    to the set depth (Weyl equidistribution; slow but certain).
+    The voice is linear in scale: triad(c·main, c·geo) = c·triad(main, geo) for
+    c > 0, so the master's level is known before it renders (master_peak) and a
+    cached unit shape gives the exact closed form while the render resolves
+    (virtual_voice). How long to keep modulating that virtual state is
+    probabilistic: thread_budget.resolve_horizon uses Cantelli's inequality
+    P(T ≥ μ + kσ) ≤ 1/(1 + k²) on each job's measured run times (finishes
+    within the horizon with probability ≥ q for any distribution), and
+    virtual_blocks = ceil(horizon / block).
+  Video CPU: the projection scale 2·tan(fov/2) is now computed once per field
+  of view instead of once per vertex (identical pixels).
+```
+
+### R55.1 runtime toolkit
+
+R55.1 adds optional, side-effect-free runtime primitives in `groovebox_runtime`: injected MIDI/Bluetooth/CAT adapter contracts, transmit-gated amateur-radio PTT, circuit breaking, bounded health events, deterministic collaboration operation merging, and advisory device profiles. See `docs/R55.1-RUNTIME-TOOLKIT.md`. These are integration foundations; they do not claim complete UI workflows or automatic hardware support.
+
+R64 IMPORT FABRIC — CORE, USER APPS AND DEVELOPER APPS
+----------------------------------------------------
+Groovebox maintains one versioned import map for the installed core and the
+configured user/developer application roots. The map is metadata-only: it
+records module paths and import relationships without importing every module.
+It is cached per Python ABI and invalidated when mapped Python sources change.
+
+Startup initializes the map after the thread-budget environment is applied and
+before the main UI/application tree is imported. This gives sCode and the app
+launcher a common module inventory without eagerly loading GUI, hardware, media,
+network, or optional math integrations. Optional integrations load only when
+the feature requests them. Missing optional packages therefore remain feature
+errors, not global startup failures.
+
+User apps may be registered through GROOVEBOX_USER_APP_PATHS and developer app
+roots through GROOVEBOX_DEV_APP_PATHS (path-separated directories). The developer
+overlay exposes dev_overlay.import_map() to include the active overlay src tree
+and the user app directory. import_fabric.application_scope() temporarily adds
+only the selected app's import roots and restores sys.path on exit. App isolation
+still requires the existing worker/process permission boundary: a shared import
+map is not a sandbox and does not make mutable Python module state safe to share.
+
+The map is a discovery/initialization optimization, not a proof that every
+third-party dependency is installed or compatible. Frozen builds must still
+include their declared runtime dependencies; native extensions remain bound to
+the selected interpreter/ABI.
+
+
+R191 completion-services ledger and current gates: see `R191-CONSOLIDATED-EXECUTION-LEDGER-20261115.md` and `R191-COMPLETION-PASS-20261115.md`.
+
+
+## Autopilot seed lineage and generated seeds (R75)
+
+The GOAVA Autopilot derives its local deterministic root from three independently
+editable project inputs: the dedicated Superseed, the ordinary Global Seed script,
+and the optional Starter Patch Seed. `groovebox_runtime.seed_lineage` performs the
+canonical multi-source hashing and writes branch-specific `MG-SEED-V1` outputs.
+Each branch output is persisted with its candidate pattern in the bounded local
+SQLite archive. The Autopilot panel exposes a synchronized Superseed textbox and
+a live generated-seed textbox; explicit controls copy an output to the Global Seed
+or Starter Patch Seed, or promote it to Superseed. The Superseed can also be used
+as the whole-project Starter Patch Seed fallback when the one-shot field is empty.
+No seed is applied to the active project without an explicit user action.
+
+## R108 update — canonical frequencies, console, and ISO media writer
+
+R108 adds an absolute Fractal Seed root frequency (default 432 Hz) that is normalized against the main base-frequency control and propagated into canonical sequence pitch ratios. GOAVA exposes three independent voice amplitudes in Performance → Canonical / Seed; those values reach event metadata and the actual GOAVA audio mix. RAND now passes its captured per-engine RNG through the automation-lane writer instead of reconstructing a project-seed RNG there. LOCK remains a deterministic relationship/phase engine, not a blanket randomizer for unrelated synth controls.
+
+The in-app Console button is reachable from the main global row, Ctrl+Shift+` opens it, and Settings/Compatibility also lists it. Positional command arguments are forwarded correctly. The console now exposes 15 additional tools: `canonicals`, `runtime`, `windows`, `status`, `project`, `seed`, `goava`, `fractal`, `audio`, `exports`, `threads`, `ui`, `caches`, `focus`, and `save`. Existing commands include `help`, `panels`, `mgr types`, `mem`, `swap`, and `trim`. Quoted multiword arguments are supported.
+
+The active ISO overlay is synchronized from the root source. Program Builder reports prepared language runtimes instead of showing redundant manual language-install buttons. The ISO build provisions Go, Julia 1.11.7/JuliaCall, LuaJIT, C/C++, Python/Shell, and a Rust toolchain payload. The finalizer now compiles source in memory, removes stale bytecode caches from deployed app/helper trees, and fails if any remain.
+
+For a removable drive holding five ISO images, use `BUILD_ISO/write_five_isos_7part.sh`. It selects the five newest complete ISOs from `BUILD_ISO/dist` and `dist` (or from `GROOVEBOX_ISO_DIRS`), then creates seven GPT partitions: one shared signed Limine boot partition, five separate ISO archive partitions, and one remaining data partition. The writer is destructive and requires explicit device-path and `ERASE-USB` confirmations.
+
+Latitude dialog sizing now clamps to the screen's actual available work area. This source fix does not substitute for a physical Latitude test of compositing, black windows, control hit targets, or scrolling.

@@ -1,0 +1,305 @@
+{
+  "algorithm_automation_contract": {
+    "activation": "same applied Algorithm state used by step-side XMOD",
+    "composes_automation": false,
+    "composes_steps": false,
+    "interpolation": "endpoint and between-point automation states both modulated",
+    "runtime_variable_reach": [
+      "resolved sequence numeric variables",
+      "resolved synth numeric variables"
+    ]
+  },
+  "appliance_base": "sOS / Fedora 43 game-ready rootfs",
+  "appliance_storage_boot": {
+    "boot_launcher": "recreates missing directories and Python-validates groovebox_paths before UI startup",
+    "installer": "creates and write-probes all writable Groovebox roots on target before bootloader completion",
+    "network_inbox": "/var/lib/groovebox/Nearby Grooveboxes/Inbox",
+    "persistent_root": "/var/lib/groovebox",
+    "temp": "GROOVEBOX_DATA_DIR/temp"
+  },
+  "architecture": "x86_64",
+  "author_numeric_font": {
+    "base": 16,
+    "crossbar_count": 4,
+    "crossbar_states": [
+      0,
+      0.5,
+      1
+    ],
+    "full_cycle_cell": 16,
+    "full_cycle_dotted_mask": 0,
+    "full_cycle_invariant": "12/12 solid main strokes + 4/4 solid subdividers",
+    "full_cycle_main_strokes": 12,
+    "full_cycle_main_strokes_solid": 12,
+    "full_cycle_solid_mask": 15,
+    "precomputed_semantic_states": 5188,
+    "precomputed_variants": 5188,
+    "rewritable_per_field": true,
+    "scheme": "base16-squiggle-crossbar-subscale-v7",
+    "spacing_rule": {
+      "spaced": "1/1 slot",
+      "unspaced": "1/2 slot"
+    },
+    "squiggle_weight": "2^-1",
+    "subscale_rule": "slot k => 2^(-4k)",
+    "underlying_value_preserved": true
+  },
+  "builders": {
+    "linux": "appliance_tools/BUILD_AND_BURN_LINUX.sh",
+    "macos": "appliance_tools/BUILD_AND_BURN_MACOS.command",
+    "scode": "appliance_tools/INSTALL_WITH_SCODE.sh",
+    "windows": "appliance_tools/BUILD_AND_BURN_WINDOWS.ps1"
+  },
+  "draw_record_layers": {
+    "destinations": [
+      "global",
+      "selected operator"
+    ],
+    "layer_types": [
+      "draw",
+      "record",
+      "sample"
+    ],
+    "layered": true,
+    "merged_main_control": "✎🎙 Draw / Record Layers",
+    "project_storage": [
+      "recordings",
+      "layers"
+    ]
+  },
+  "fractal_seed_mode_v3": {
+    "authored_hit_policy": "generated Fractal Seed events are tagged with symbol/lineage provenance; authored events are not overwritten by Explorer preview scenarios",
+    "default_enabled_for_new_or_legacy_projects": true,
+    "deliberate_scenarios": {
+      "allowed": [
+        "none",
+        "omit_every_third",
+        "phase_plus_one"
+      ],
+      "require_both": [
+        "mode_enabled",
+        "canonical_controls"
+      ]
+    },
+    "explicit_saved_off_preserved": true,
+    "generation": "deterministic bounded L-system; explicit truncation causes refusal rather than silent partial material",
+    "gui_entry": "Musical Explorer button opens docs/fractal-seed-mode/musical_explorer.html without mutating live audio",
+    "project_round_trip": [
+      "fractal_seed_mode_enabled",
+      "engines.fractal_seed",
+      "master_volume",
+      "master_volume_percent"
+    ],
+    "random_probability_gates": false,
+    "symbolic_seed_identity": "SHA-256 of axiom + rewrite table; independent of evaluation depth/window/tempo"
+  },
+  "full_acceleration": {
+    "abi": 9,
+    "consumers": [
+      "canonical generation/reconciliation gates",
+      "audio offline/play render scratch and reusable stream buffers",
+      "visual preview/frame scheduling",
+      "parametric background and monitor QoS",
+      "layered media decode/reconstruction",
+      "game/world identity and world-format pooling",
+      "performance script compilation",
+      "project save/autosave side effects",
+      "symbol/UI QoS and 5,188-state author-number glyph atlas",
+      "universal 18-format pool request descriptors",
+      "worker/completion publication with stale-result rejection"
+    ],
+    "realtime_audio_policy": "no subprocess/IPC inside callback; sCode plans outside callback and Python/native DSP executes the selected work",
+    "required": true
+  },
+  "heuristic_writer_contract": {
+    "algorithm_xmod_gate": "applied Algorithm state; independent of heuristic STEP/AUTOMATION writers",
+    "control_count": 2,
+    "controls": [
+      "HEURISTIC WRITE STEP",
+      "HEURISTIC WRITE AUTOMATION"
+    ],
+    "independent_revert_memory": true,
+    "legacy_direct_step_writer": "retired",
+    "scope": [
+      "GLOBAL",
+      "LOCAL"
+    ],
+    "seq_synth_action": "one-shot Apply Heuristic -> Seq Synth authors synth/mod-patch/script/domain context; not a third writer"
+  },
+  "local_ffmpeg_contract": {
+    "build": "BUILD_KIT/build.py provisions/validates then bundles local pair as mandatory binaries",
+    "first_launch": "run_groovebox.py provisions/validates local pair before UI import",
+    "launchers": "desktop/mobile/hybrid fail closed if local pair cannot be provisioned",
+    "linux_bootstrap": "static x86_64/arm64 download preferred; validated host-pair copy is bootstrap fallback",
+    "runtime_resolution": "bin/ffmpeg + bin/ffprobe only; no PATH fallback",
+    "source_archive_note": "platform-matching binaries may be populated at first launch/build; placeholder scripts are not treated as valid codecs"
+  },
+  "nearby_groovebox_wifi": {
+    "appliance_hardware_auto_config": {
+      "direct_interface_export": "GROOVEBOX_WIFI_IFACE",
+      "driver_policy": "use kernel-bound driver/firmware discovered from sysfs; no chipset hardcoding",
+      "first_boot_helper": "CONFIGURE_APPLIANCE_WIFI.sh",
+      "linux_stack": "NetworkManager + rfkill + iw/sysfs capability inventory",
+      "module": "appliance_wifi.py",
+      "selection": "prefer connected radio for client networking and a spare AP-capable radio for Direct mode",
+      "single_radio_policy": "never auto-start hotspot; Direct mode remains explicit"
+    },
+    "direct_mode": "Groovebox-Direct self-hosted Wi-Fi link when supported",
+    "incoming_files_default": "disabled",
+    "internet_required": false,
+    "presence": "automatic while Groovebox is running once an IP link exists",
+    "router_required": false
+  },
+  "optimizer_contract": [
+    "logic-number cross casting",
+    "deterministic finite pool routing",
+    "18 universal pool formats",
+    "format identity/slot/generation/lane/coalescing/buffer/result routing",
+    "all poolable requests normalized through one request pipeline",
+    "PURE/GENERATION/FRAME/STREAM/SIDE_EFFECT completion policies",
+    "separate scode-work worker pool and scode-complete publication thread",
+    "generation/frame stale completion rejection",
+    "latest-ready STREAM publication",
+    "side effects never replayed from cache or coalesced",
+    "Qt completion marshaling to the GUI thread",
+    "realtime audio callback free of sCode IPC/blocking completion work",
+    "host request descriptors parity-tested against stage-0 sCode",
+    "base-16 author-number semantic packet pooling",
+    "0..16 x squiggle x spacing x 3^4 ordered-crossbar states",
+    "2^-4k subscale decomposition and spacing-weight parity in sCode",
+    "symbol dirty-gating and immutable glyph packet reuse"
+  ],
+  "performance_media": [
+    "Parametric Remix file rendering",
+    "timed mixed-media playlist including still images",
+    "external display/audio routing",
+    "layered Draw Wave",
+    "layered Record/Sample tabs",
+    "relative time scalar reconstruction",
+    "heuristic and parametric interpolation",
+    "frequency peak and spectrum monitor",
+    "Play Sample and WAV export"
+  ],
+  "product": "Mathematician's Groovebox + sCode Standalone Appliance",
+  "project_roundtrip_keys": [
+    "media_workbench_state",
+    "scode_optimizer",
+    "author_numeric_font"
+  ],
+  "project_workspace": {
+    "index": "metadata/project_index.json",
+    "layout_version": 2,
+    "legacy_save_migration": "save targets normalize into a named project folder",
+    "performance_shared_roots": true,
+    "project_document": "<Projects>/<Project>/<Project>.MCC",
+    "subdirectories": [
+      "samples/imports",
+      "samples/global",
+      "samples/operators",
+      "recordings",
+      "layers",
+      "exports/audio",
+      "exports/video",
+      "exports/frames",
+      "games",
+      "metadata",
+      "cache"
+    ]
+  },
+  "radio_viewport": {
+    "artwork_resizes_panel": false,
+    "artwork_scale": "native/authored",
+    "fixed_pixels": [
+      384,
+      148
+    ],
+    "scrollbars": "horizontal + vertical as needed"
+  },
+  "release_candidate": {
+    "base_asset": "Groovebox-R28.4.50-GAME-MEDIA-OUTPUT-BRIDGE-20261024.2.zip",
+    "base_asset_sha256": "f1e1d316e538646feae4b579c83e4cbf9ecf4d04da63d008b53ad6f83fa0d69f",
+    "base_asset_size_bytes": 21345662,
+    "base_release": "R28.4.50",
+    "fresh_iso_built": false,
+    "hotfix": "HF2",
+    "physical_boot_tested": false,
+    "physical_microphone_tested": false,
+    "physical_speaker_audio_tested": false,
+    "release_kind": "patched source archive",
+    "validation_summary": {
+      "targeted_regression_tests_passed": 71,
+      "euclidean_fifth_canonical_checks_passed": "24/24",
+      "crc32c_installer_source_checks_passed": "10/10",
+      "python_compile": "passed",
+      "shell_syntax": "passed",
+      "full_repository_pytest": "not_claimed_pass_due_to_historical_snapshot_test_paths_duplicate test names and missing PyQt6",
+      "fresh_iso_built": false,
+      "physical_boot_tested": false,
+      "physical_speaker_audio_tested": false,
+      "physical_microphone_tested": false,
+      "r23h_volume_verifier": "passed all source-contract predicates",
+      "r23j_saved_volume_verifier": "passed all source-contract predicates"
+    },
+    "verifier_hotfix": "R23h/R23j volume verifier contract predicates updated to match 72% first-launch default and current playback mixer command syntax; runtime audio code unchanged."
+  },
+  "release_contract": "sCode ABI 9 -> Groovebox project-local media runtime -> sOS staged /opt/groovebox appliance",
+  "scode_appliance_installer_abi": 1,
+  "scode_completion_abi": 1,
+  "scode_completion_policy_count": 5,
+  "scode_optimizer_abi": 9,
+  "scode_pool_abi": 3,
+  "scode_pool_format_count": 18,
+  "scode_required": true,
+  "sos_audio_volume_contract": {
+    "boot_initialization": "one-time alsactl init remains in sos-system-media-ready; persisted desired volume is restored afterward",
+    "fresh_hardware_default_percent": 72,
+    "live_slider_behavior": "set updates ALSA/PipeWire without alsactl init or route reset",
+    "microphone_capture_controls_modified_by_playback_router": false,
+    "playback_route_behavior": "media_output_router does not rerun alsactl init on each playback; it preserves stored desired volume and only prepares UCM on a route change",
+    "saved_volume_range": "0..100 inclusive, explicit 0 preserved"
+  },
+  "storage_maintenance": {
+    "autosave_recovery": [
+      "Recover",
+      "Delete Autosave",
+      "Ignore for Now",
+      "Project Title",
+      "Project Notes",
+      "timestamp/path/size"
+    ],
+    "data_root": {
+      "appliance": "/var/lib/groovebox",
+      "auto_create": "before FFmpeg/network/UI startup",
+      "desktop": "platform per-user application data"
+    },
+    "exports": "current-project and global export cleanup are separate explicit actions",
+    "known_grooveboxes": "bounded persistent metadata history; forget selected/reset history never deletes received files",
+    "protected_by_safe_cleanup": [
+      "projects",
+      "imported originals",
+      "completed recordings",
+      "autosaves",
+      "exports"
+    ],
+    "safe_emergency_cleanup": [
+      "cache",
+      "project cache",
+      "temp",
+      "logs",
+      "incomplete recording scratch"
+    ],
+    "unused_media": "detect first; explicit confirmed delete only",
+    "usage_categories": [
+      "projects",
+      "samples",
+      "games",
+      "exports",
+      "nearby inbox",
+      "cache",
+      "temp",
+      "logs",
+      "network state",
+      "autosaves/recovery"
+    ]
+  }
+}

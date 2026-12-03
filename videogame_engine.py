@@ -22,29 +22,32 @@
 # =============================================================================
 from __future__ import annotations
 
+import csv
 import gzip
 import hashlib
 import io
 import json
 import math
+import queue
+import threading
+import time
 import os
 import shutil
 import stat
 import struct
 import tempfile
-import threading
 import wave
 import zipfile
 from dataclasses import dataclass, asdict, field
 from typing import Any, Dict, List, Optional, Tuple
-try:
-    from concurrent.futures import ThreadPoolExecutor, Future
-except Exception:  # pragma: no cover
-    ThreadPoolExecutor = None  # type: ignore
-    Future = None  # type: ignore
 
 from visual_determinism import fibonacci_view, select_views, visual_signal_id, composition_fingerprint as visual_composition_fingerprint
 from fractal_spatial_engine import FractalSpatialEngine, build_spatial_state
+from trig_series import (
+    cyclic_isn_scalar as _book_cyclic_isn, isx_scalar as _book_isx,
+    isy_scalar as _book_isy, tan_scalar as _book_tan,
+    inverse_isn_scalar as _book_isn_inv, inverse_ics_scalar as _book_ics_inv,
+)
 
 # Meum lattice (same constants as the signal generator — identity partner)
 MEUM = 1.1975807343385265
@@ -54,171 +57,254 @@ MEUM_NORM = (MEUM - 1.0) / MEUM
 PHI = 1.618033988749895
 PHI_INV = PHI - 1.0
 
+
 # ---------------------------------------------------------------------------
-# WORLD CHUNK STREAMER (WoW-scale LODs, multithreaded, residue-only far field)
+# PLANETARY WORLD KERNEL 2026
+# Deterministic N-body-lite gameplay: finite seed -> an unbounded stream of
+# planets, moons, stations and encounters.  The player is integrated in metres
+# with semi-implicit Verlet-style stepping; no flat terrain is required.
 # ---------------------------------------------------------------------------
-class WorldChunkStreamer:
-    """Deterministic chunk streaming with LOD ladders.
+GOAVA_OFF_BLEED = 0.0   # GROOVEBOX_R23R_GOAVA_ONLY_WHEN_ON_20261103 (main window 'GOAVA while off' slider)
 
-    Near chunks: full prop lists (still pure residue math, no assets).
-    Mid chunks: sparse silhouettes.
-    Far chunks: single residual height/color sample (billboard cost).
+def _vadd(a,b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
+def _vsub(a,b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
+def _vmul(a,k): return (a[0]*k, a[1]*k, a[2]*k)
+def _vdot(a,b): return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+def _vlen(a): return math.sqrt(max(0.0,_vdot(a,a)))
+def _vnorm(a):
+    n=_vlen(a)
+    return (a[0]/n,a[1]/n,a[2]/n) if n != 0.0 else (0.0,1.0,0.0)
+def _vcross(a,b): return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
 
-    Generation runs on a small worker pool so the game tick never blocks on
-    far-field expansion. All results are pure functions of (seed, cx, cz, lod).
-    """
+class PlanetaryWorld:
+    """Seeded infinite-ish solar system with gravity, transfer travel and local frames."""
+    G = 0.00042
+    def __init__(self, seed):
+        self.seed=int(seed)&0x7fffffff
+        self.planets=[]
+        # A finite descriptor generates an infinite deterministic catalogue on demand.
+        for i in range(9):
+            a=math.tau*meum_game_residue(self.seed,f'planet:a:{i}')
+            orbit=260.0 + i*i*115.0 + 900.0*meum_game_residue(self.seed,f'planet:r:{i}')
+            mass=6000.0 + 90000.0*meum_game_residue(self.seed,f'planet:m:{i}')
+            radius=18.0 + 70.0*meum_game_residue(self.seed,f'planet:size:{i}')
+            inc=(-0.25+0.5*meum_game_residue(self.seed,f'planet:i:{i}'))
+            self.planets.append({'id':f'P{i}','orbit':orbit,'angle':a,'mass':mass,'radius':radius,'inclination':inc})
+        self.t=0.0
+        self.pos=_vadd(self._planet_pos(self.planets[0],0.0),(0.0,self.planets[0]['radius']+7.0,0.0))
+        # Tangential launch: stable enough for gameplay, then gravity takes over.
+        p=self._planet_pos(self.planets[0],0.0); radial=_vnorm(_vsub(self.pos,p));
+        tangent=_vnorm(_vcross((0.0,1.0,0.0),radial))
+        if _vlen(tangent) == 0.0: tangent=(1.0,0.0,0.0)
+        self.vel=_vmul(tangent, math.sqrt(self.G*self.planets[0]['mass']/max(1.0,self.planets[0]['radius']+7.0))*0.86)
+        self.thrust=0.0
+        self.accel=(0.0,0.0,0.0)
+        self.gravity=(0.0,0.0,0.0)
+        self.current_planet=0
+        self.landed=True
+        self.sector=(0,0,0)
+        self.travel_log=[]
+        self.gravity,self.current_planet=self.acceleration_at(self.pos)
 
-    CHUNK = 16.0          # world units per chunk edge
-    NEAR_R = 2            # chunks (Chebyshev) for full detail
-    MID_R = 5
-    FAR_R = 10
-    MAX_CACHED = 220
+    def _planet_pos(self,p,t):
+        ang=p['angle'] + t*math.sqrt(self.G*7000.0/max(1.0,p['orbit']**3))
+        x=p['orbit']*math.cos(ang); z=p['orbit']*math.sin(ang)
+        y=math.sin(ang*0.7)*p['orbit']*p['inclination']*0.12
+        return (x,y,z)
 
-    def __init__(self, seed: int, workers: int = 2):
-        self.seed = int(seed) & 0x7FFFFFFF
-        self._cache: Dict[Tuple[int, int, int], dict] = {}
-        self._inflight: Dict[Tuple[int, int, int], Any] = {}
-        self._lock = threading.Lock()
-        n = max(1, min(4, int(workers)))
-        self._pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="chunk") if ThreadPoolExecutor else None
+    def bodies_near(self, pos, radius=2200.0):
+        out=[]
+        for i,p in enumerate(self.planets):
+            pp=self._planet_pos(p,self.t); d=_vlen(_vsub(pp,pos))
+            if d<=radius: out.append((i,p,pp,d))
+        return out
 
-    @staticmethod
-    def world_to_chunk(x: float, z: float) -> Tuple[int, int]:
-        return int(math.floor(x / WorldChunkStreamer.CHUNK)), int(math.floor(z / WorldChunkStreamer.CHUNK))
+    def acceleration_at(self,pos):
+        g=(0.0,0.0,0.0); strongest=None; best=math.inf
+        for i,p,pp,_d0 in self.bodies_near(pos, radius=5000.0):
+            r=_vsub(self._planet_pos(p,self.t),pos); d=max(2.0,_vlen(r))
+            a=self.G*p['mass']/(d*d)
+            g=_vadd(g,_vmul(_vnorm(r),a))
+            if d<best: best=d; strongest=i
+        return g,strongest
 
-    def _residue(self, cx: int, cz: int, tag: str) -> float:
-        h = hashlib.blake2b(f"{self.seed}|{cx}|{cz}|{tag}".encode("utf-8"), digest_size=8).digest()
-        return int.from_bytes(h, "big") / 18446744073709551616.0
+    def step(self,dt, thrust_vector=(0.0,0.0,0.0)):
+        dt=max(0.001,min(0.1,float(dt))); self.t+=dt
+        self.gravity,self.current_planet=self.acceleration_at(self.pos)
+        thrust=_vmul(thrust_vector, 8.0)
+        self.accel=_vadd(self.gravity,thrust)
+        # Semi-implicit integration conserves the useful orbital feel better than
+        # position-first Euler and remains deterministic across platforms.
+        self.vel=_vadd(self.vel,_vmul(self.accel,dt))
+        self.pos=_vadd(self.pos,_vmul(self.vel,dt))
+        if self.current_planet is not None:
+            pp=self._planet_pos(self.planets[self.current_planet],self.t)
+            d=_vlen(_vsub(self.pos,pp)); r=self.planets[self.current_planet]['radius']
+            self.landed=d<=r+2.0
+            if self.landed and _vlen(self.vel)<2.5:
+                n=_vnorm(_vsub(self.pos,pp)); self.pos=_vadd(pp,_vmul(n,r+1.5))
+        self.sector=tuple(int(math.floor(c/2500.0)) for c in self.pos)
 
-    def _build_chunk(self, cx: int, cz: int, lod: int) -> dict:
-        """Pure function — safe to call on a worker thread."""
-        base_x = (cx + 0.5) * self.CHUNK
-        base_z = (cz + 0.5) * self.CHUNK
-        elev = self._residue(cx, cz, "elev")
-        biome = self._residue(cx, cz, "biome")
-        hue = (self._residue(cx, cz, "hue") * 360.0) % 360.0
-        props = []
-        if lod <= 0:
-            # Full detail: a handful of deterministic props
-            n = 3 + int(self._residue(cx, cz, "nprop") * 6)
-            for i in range(n):
-                px = base_x + (self._residue(cx, cz, f"px{i}") - 0.5) * self.CHUNK * 0.9
-                pz = base_z + (self._residue(cx, cz, f"pz{i}") - 0.5) * self.CHUNK * 0.9
-                kind = ("tree", "rock", "ruin", "crystal", "beacon")[int(self._residue(cx, cz, f"pk{i}") * 5) % 5]
-                props.append({
-                    "x": px, "z": pz,
-                    "kind": kind,
-                    "scale": 0.4 + self._residue(cx, cz, f"ps{i}") * 1.6,
-                    "hue": (hue + self._residue(cx, cz, f"ph{i}") * 40.0) % 360.0,
-                })
-        elif lod == 1:
-            # Mid: 1-2 silhouettes
-            n = 1 + int(self._residue(cx, cz, "midn") * 2)
-            for i in range(n):
-                props.append({
-                    "x": base_x + (self._residue(cx, cz, f"mx{i}") - 0.5) * self.CHUNK * 0.6,
-                    "z": base_z + (self._residue(cx, cz, f"mz{i}") - 0.5) * self.CHUNK * 0.6,
-                    "kind": "silhouette",
-                    "scale": 0.8 + self._residue(cx, cz, f"ms{i}"),
-                    "hue": hue,
-                })
-        # lod >= 2: residue-only — no props, just elev/hue for far billboard
-        return {
-            "cx": cx, "cz": cz, "lod": lod,
-            "base_x": base_x, "base_z": base_z,
-            "elev": elev, "biome": biome, "hue": hue,
-            "props": props,
-        }
+    def local_frame(self):
+        """Camera frame whose image plane is perpendicular to gravity.
+        Up is opposite gravity; forward is velocity projected into the tangent plane."""
+        up=_vnorm(_vmul(self.gravity,-1.0)) if _vlen(self.gravity) != 0.0 else (0.0,1.0,0.0)
+        forward=_vsub(self.vel,_vmul(up,_vdot(self.vel,up)))
+        if _vlen(forward) == 0.0: forward=(0.0,0.0,1.0)
+        forward=_vnorm(forward)
+        right=_vnorm(_vcross(forward,up))
+        forward=_vnorm(_vcross(up,right))
+        return right,up,forward
 
-    def _lod_for(self, cx: int, cz: int, pcx: int, pcz: int) -> int:
-        d = max(abs(cx - pcx), abs(cz - pcz))
-        if d <= self.NEAR_R:
-            return 0
-        if d <= self.MID_R:
-            return 1
-        return 2
+    def target_planet(self):
+        best=None; bd=math.inf
+        for i,p,pp,d in self.bodies_near(self.pos,10000.0):
+            if i==self.current_planet: continue
+            if d<bd: best=(i,p,pp,d); bd=d
+        return best
 
-    def request_around(self, player_x: float, player_z: float) -> List[dict]:
-        """Return ready chunks around the player; schedule missing ones async."""
-        pcx, pcz = self.world_to_chunk(player_x, player_z)
-        ready: List[dict] = []
-        needed = []
-        for dx in range(-self.FAR_R, self.FAR_R + 1):
-            for dz in range(-self.FAR_R, self.FAR_R + 1):
-                cx, cz = pcx + dx, pcz + dz
-                lod = self._lod_for(cx, cz, pcx, pcz)
-                if max(abs(dx), abs(dz)) > self.FAR_R:
-                    continue
-                key = (cx, cz, lod)
-                if self._lock:
-                    with self._lock:
-                        ch = self._cache.get(key)
-                else:
-                    ch = self._cache.get(key)
-                if ch is not None:
-                    ready.append(ch)
-                else:
-                    needed.append(key)
-        # Schedule builds (prefer near first)
-        needed.sort(key=lambda k: max(abs(k[0] - pcx), abs(k[1] - pcz)))
-        for key in needed[:24]:  # budget per frame
-            self._schedule(key)
-        # Collect finished futures
-        self._collect_futures()
-        # Evict if cache is huge
-        if self._lock:
-            with self._lock:
-                if len(self._cache) > self.MAX_CACHED:
-                    # drop farthest
-                    items = sorted(self._cache.items(), key=lambda kv: max(abs(kv[0][0] - pcx), abs(kv[0][1] - pcz)), reverse=True)
-                    for k, _ in items[: len(self._cache) - self.MAX_CACHED]:
-                        self._cache.pop(k, None)
-        return ready
+    def to_dict(self):
+        return {'t':round(self.t,6),'pos':[round(x,6) for x in self.pos],
+                'vel':[round(x,6) for x in self.vel],'gravity':[round(x,6) for x in self.gravity],
+                'accel':[round(x,6) for x in self.accel],'planet':self.current_planet,
+                'landed':self.landed,'sector':list(self.sector)}
 
-    def _schedule(self, key: Tuple[int, int, int]) -> None:
-        if key in self._inflight or (self._lock and key in self._cache):
-            return
-        cx, cz, lod = key
-        if self._pool is None:
-            ch = self._build_chunk(cx, cz, lod)
-            if self._lock:
-                with self._lock:
-                    self._cache[key] = ch
-            else:
-                self._cache[key] = ch
-            return
-        if key in self._inflight:
-            return
-        fut = self._pool.submit(self._build_chunk, cx, cz, lod)
-        self._inflight[key] = fut
+class SpriteGrammar:
+    """Finite helper-sprite vocabulary -> unlimited deterministic composite entities."""
+    PARTS=('core','ring','panel','wing','engine','crystal','antenna','window','spike','orb')
+    def __init__(self,seed): self.seed=int(seed)&0x7fffffff
+    def entity(self,kind,index=0):
+        n=3+int(5*meum_game_residue(self.seed,f'sprite:n:{kind}:{index}'))
+        return {'kind':kind,'parts':[self.PARTS[int(meum_game_residue(self.seed,f'sprite:{kind}:{index}:{j}')*len(self.PARTS))%len(self.PARTS)] for j in range(n)],
+                'scale':0.5+2.5*meum_game_residue(self.seed,f'sprite:s:{kind}:{index}'),
+                'phase':math.tau*meum_game_residue(self.seed,f'sprite:p:{kind}:{index}')}
+    def encounter(self,index):
+        # Composition of the same finite parts gives an effectively unbounded
+        # content space without shipping one sprite file per creature/object.
+        return self.entity(f'encounter_{index%17}',index)
 
-    def _collect_futures(self) -> None:
-        done = []
-        for key, fut in list(self._inflight.items()):
-            if getattr(fut, "done", lambda: True)():
-                try:
-                    ch = fut.result()
-                except Exception:
-                    ch = None
-                if ch is not None:
-                    if self._lock:
-                        with self._lock:
-                            self._cache[key] = ch
-                    else:
-                        self._cache[key] = ch
-                done.append(key)
-        for k in done:
-            self._inflight.pop(k, None)
 
-    def shutdown(self) -> None:
-        if self._pool is not None:
-            try:
-                self._pool.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                try:
-                    self._pool.shutdown(wait=False)
-                except Exception:
-                    pass
+# ---------------------------------------------------------------------------
+# PLANETARY WORLD KERNEL 2026
+# Deterministic N-body-lite gameplay: finite seed -> an unbounded stream of
+# planets, moons, stations and encounters.  The player is integrated in metres
+# with semi-implicit Verlet-style stepping; no flat terrain is required.
+# ---------------------------------------------------------------------------
+def _vadd(a,b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
+def _vsub(a,b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
+def _vmul(a,k): return (a[0]*k, a[1]*k, a[2]*k)
+def _vdot(a,b): return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+def _vlen(a): return math.sqrt(max(0.0,_vdot(a,a)))
+def _vnorm(a):
+    n=_vlen(a)
+    return (a[0]/n,a[1]/n,a[2]/n) if n != 0.0 else (0.0,1.0,0.0)
+def _vcross(a,b): return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+
+class PlanetaryWorld:
+    """Seeded infinite-ish solar system with gravity, transfer travel and local frames."""
+    G = 0.00042
+    def __init__(self, seed):
+        self.seed=int(seed)&0x7fffffff
+        self.planets=[]
+        # A finite descriptor generates an infinite deterministic catalogue on demand.
+        for i in range(9):
+            a=math.tau*meum_game_residue(self.seed,f'planet:a:{i}')
+            orbit=260.0 + i*i*115.0 + 900.0*meum_game_residue(self.seed,f'planet:r:{i}')
+            mass=6000.0 + 90000.0*meum_game_residue(self.seed,f'planet:m:{i}')
+            radius=18.0 + 70.0*meum_game_residue(self.seed,f'planet:size:{i}')
+            inc=(-0.25+0.5*meum_game_residue(self.seed,f'planet:i:{i}'))
+            self.planets.append({'id':f'P{i}','orbit':orbit,'angle':a,'mass':mass,'radius':radius,'inclination':inc})
+        self.t=0.0
+        self.pos=_vadd(self._planet_pos(self.planets[0],0.0),(0.0,self.planets[0]['radius']+7.0,0.0))
+        # Tangential launch: stable enough for gameplay, then gravity takes over.
+        p=self._planet_pos(self.planets[0],0.0); radial=_vnorm(_vsub(self.pos,p));
+        tangent=_vnorm(_vcross((0.0,1.0,0.0),radial))
+        if _vlen(tangent) == 0.0: tangent=(1.0,0.0,0.0)
+        self.vel=_vmul(tangent, math.sqrt(self.G*self.planets[0]['mass']/max(1.0,self.planets[0]['radius']+7.0))*0.86)
+        self.thrust=0.0
+        self.accel=(0.0,0.0,0.0)
+        self.gravity=(0.0,0.0,0.0)
+        self.current_planet=0
+        self.landed=True
+        self.sector=(0,0,0)
+        self.travel_log=[]
+
+    def _planet_pos(self,p,t):
+        ang=p['angle'] + t*math.sqrt(self.G*7000.0/max(1.0,p['orbit']**3))
+        x=p['orbit']*math.cos(ang); z=p['orbit']*math.sin(ang)
+        y=math.sin(ang*0.7)*p['orbit']*p['inclination']*0.12
+        return (x,y,z)
+
+    def bodies_near(self, pos, radius=2200.0):
+        out=[]
+        for i,p in enumerate(self.planets):
+            pp=self._planet_pos(p,self.t); d=_vlen(_vsub(pp,pos))
+            if d<=radius: out.append((i,p,pp,d))
+        return out
+
+    def acceleration_at(self,pos):
+        g=(0.0,0.0,0.0); strongest=None; best=math.inf
+        for i,p,pp,_d0 in self.bodies_near(pos, radius=5000.0):
+            r=_vsub(self._planet_pos(p,self.t),pos); d=max(2.0,_vlen(r))
+            a=self.G*p['mass']/(d*d)
+            g=_vadd(g,_vmul(_vnorm(r),a))
+            if d<best: best=d; strongest=i
+        return g,strongest
+
+    def step(self,dt, thrust_vector=(0.0,0.0,0.0)):
+        dt=max(0.001,min(0.1,float(dt))); self.t+=dt
+        self.gravity,self.current_planet=self.acceleration_at(self.pos)
+        thrust=_vmul(thrust_vector, 8.0)
+        self.accel=_vadd(self.gravity,thrust)
+        # Semi-implicit integration conserves the useful orbital feel better than
+        # position-first Euler and remains deterministic across platforms.
+        self.vel=_vadd(self.vel,_vmul(self.accel,dt))
+        self.pos=_vadd(self.pos,_vmul(self.vel,dt))
+        if self.current_planet is not None:
+            pp=self._planet_pos(self.planets[self.current_planet],self.t)
+            d=_vlen(_vsub(self.pos,pp)); r=self.planets[self.current_planet]['radius']
+            self.landed=d<=r+2.0
+            if self.landed and _vlen(self.vel)<2.5:
+                n=_vnorm(_vsub(self.pos,pp)); self.pos=_vadd(pp,_vmul(n,r+1.5))
+        self.sector=tuple(int(math.floor(c/2500.0)) for c in self.pos)
+
+    def local_frame(self):
+        """Camera frame whose image plane is perpendicular to gravity.
+        Up is opposite gravity; forward is velocity projected into the tangent plane."""
+        up=_vnorm(_vmul(self.gravity,-1.0)) if _vlen(self.gravity) != 0.0 else (0.0,1.0,0.0)
+        forward=_vsub(self.vel,_vmul(up,_vdot(self.vel,up)))
+        if _vlen(forward) == 0.0: forward=(0.0,0.0,1.0)
+        forward=_vnorm(forward)
+        right=_vnorm(_vcross(forward,up))
+        forward=_vnorm(_vcross(up,right))
+        return right,up,forward
+
+    def target_planet(self):
+        best=None; bd=math.inf
+        for i,p,pp,d in self.bodies_near(self.pos,10000.0):
+            if i==self.current_planet: continue
+            if d<bd: best=(i,p,pp,d); bd=d
+        return best
+
+    def to_dict(self):
+        return {'t':round(self.t,6),'pos':[round(x,6) for x in self.pos],
+                'vel':[round(x,6) for x in self.vel],'gravity':[round(x,6) for x in self.gravity],
+                'accel':[round(x,6) for x in self.accel],'planet':self.current_planet,
+                'landed':self.landed,'sector':list(self.sector)}
+
+class SpriteGrammar:
+    """Finite helper-sprite vocabulary -> unlimited deterministic composite entities."""
+    PARTS=('core','ring','panel','wing','engine','crystal','antenna','window','spike','orb')
+    def __init__(self,seed): self.seed=int(seed)&0x7fffffff
+    def entity(self,kind,index=0):
+        n=3+int(5*meum_game_residue(self.seed,f'sprite:n:{kind}:{index}'))
+        return {'kind':kind,'parts':[self.PARTS[int(meum_game_residue(self.seed,f'sprite:{kind}:{index}:{j}')*len(self.PARTS))%len(self.PARTS)] for j in range(n)],
+                'scale':0.5+2.5*meum_game_residue(self.seed,f'sprite:s:{kind}:{index}'),
+                'phase':math.tau*meum_game_residue(self.seed,f'sprite:p:{kind}:{index}')}
+    def encounter(self,index):
+        # Composition of the same finite parts gives an effectively unbounded
+        # content space without shipping one sprite file per creature/object.
+        return self.entity(f'encounter_{index%17}',index)
 
 # ---------------------------------------------------------------------------
 # ESKI BOOK FRACTAL SETS (p.26) — game / package path
@@ -303,8 +389,6 @@ def eski_fractal_eval(set_name, x, c):
         y = 0.0
     if not math.isfinite(y):
         y = 0.0
-    if abs(y) > 1e6:
-        y = math.copysign(1e6, y)
     return float(y)
 
 def eski_fractal_pick(seed_key, sequential_nums=None, playlist_hash=0):
@@ -367,7 +451,7 @@ def instrument_geometry_mode(slot, phase, xyz, flags=None, fractal_set=None):
         "book_set": 0.20 + 0.20 * geo,
         "phase_lock": 0.08 * (1.5 if flags.get("phase_lock") else 0.4),
         "scatter": 0.08 * (1.5 if flags.get("randomizer") else 0.4),
-        "goava": 0.08 * (1.6 if flags.get("goava") else 0.3),
+        "goava": 0.08 * 1.6 * (1.0 if flags.get("goava") else float(flags.get("goava_bleed", GOAVA_OFF_BLEED))),   # GROOVEBOX_R23R_GOAVA_ONLY_WHEN_ON_20261103
     }
     if snap > 0.65:
         if int(slot) % 2 == 0:
@@ -424,7 +508,12 @@ GENRES = (
     "storytelling", "gta_like", "platformer", "strategy", "racing", "puzzle",
     "adventure", "dating_sim", "metroidvania",
 )
-# Genre → characteristic content-spec hook so each family the player asked for
+# Any experience is possible. Genre picks a primary hook; the world always
+# exposes the full interaction set so a seed is not locked to one mechanic.
+INTERACTION_MECHANISMS = (
+    "move", "look", "use", "place", "build", "talk", "combat",
+    "vehicle", "puzzle", "craft", "script", "free_roam",
+)
 # (FPS, RPG, storytelling, GTA-style) is always expressed as an observable hook
 # in the identity, not just a name.  open_world drives the giant common agenda.
 GENRE_HOOKS = {
@@ -656,42 +745,6 @@ def _safe_int_seed(value) -> int:
     return int.from_bytes(h[:4], "big") & 0x7FFFFFFF
 
 
-class GOAVASeedRandomizer:
-    """Authoritative stateless seed-scribed randomization API."""
-    VERSION = "goava-scribe/1"
-    def __init__(self, seed): self.seed = _safe_int_seed(seed) & 0x7FFFFFFF
-    def label(self, namespace, key=None, op="value"): return f"{namespace}|{'' if key is None else key}|{op}"
-    def residue(self, namespace, key=None, op="value"): return float(meum_game_residue(self.seed, self.label(namespace,key,op)))
-    def value(self, namespace, key=None, lo=0.0, hi=1.0, op="value"):
-        a,b=float(lo),float(hi)
-        if not (math.isfinite(a) and math.isfinite(b)): a,b=0.0,1.0
-        if b<a: a,b=b,a
-        return a+(b-a)*self.residue(namespace,key,op)
-    def index(self, namespace, key, size, op="index"):
-        n=max(0,int(size)); return 0 if n<=1 else min(n-1,int(self.residue(namespace,key,op)*n))
-    def choose(self, namespace, key, options, op="choose"):
-        vals=list(options or []); return None if not vals else vals[self.index(namespace,key,len(vals),op)]
-    def weighted(self, namespace, key, options, op="weighted"):
-        vals=list(options or [])
-        if not vals: return None
-        clean=[]; total=0.0
-        for item in vals:
-            try: weight=max(0.0,float(item[1]))
-            except Exception: weight=0.0
-            clean.append((item[0],weight)); total+=weight
-        if total<=0.0: return clean[self.index(namespace,key,len(clean),op)][0]
-        x=self.residue(namespace,key,op)*total
-        for item,weight in clean:
-            x-=weight
-            if x<0.0: return item
-        return clean[-1][0]
-    def signed(self, namespace, key, magnitude=1.0, op="signed"):
-        return (self.residue(namespace,key,op)*2.0-1.0)*abs(float(magnitude))
-    def scribe(self, namespace, key, operation, result):
-        return {"version":self.VERSION,"seed":self.seed,"namespace":str(namespace),"key":str(key),"operation":str(operation),"label":self.label(namespace,key,operation),"result":result}
-
-def goava(seed): return GOAVASeedRandomizer(seed)
-
 def _mix(seed: int, label: str) -> int:
     """Deterministic avalanche mix — unique non-redundant residue per label."""
     blob = f"{seed}|{label}|{MEUM:.12f}".encode("utf-8")
@@ -720,44 +773,86 @@ def operator_theory_enabled():
 
 
 # isn / ics / arcisn / arcics — book forms; OT video/game trig routes through these.
+# GROOVEBOX_R23R_GAME_BOOK_TRIG_20261101: the book series behind isn/ics/isx/isy were
+# referenced but never defined (NameError in game graph scripts and Operator Theory
+# mode). Same scalar series as groovebox.series_cyclic_isn / series_book_isx / isy.
+_BOOK_PI = math.pi
+
+def _book_cyclic_isn(x):
+    a = ((float(x) + _BOOK_PI) % (2.0 * _BOOK_PI)) - _BOOK_PI
+    term = a * a / 2.0; out = term; a2 = a * a
+    for n in range(2, 33):
+        term *= -(a2) / ((2.0 * n - 1.0) * (2.0 * n))
+        out += term
+    return out
+
+def _book_isx(x):
+    return 1.0 - _book_cyclic_isn(float(x))
+
+def _book_isy(x):
+    return 1.0 - _book_cyclic_isn(float(x) - _BOOK_PI / 2.0)
+
+def _book_tan(x):
+    c = _book_isx(x); s_ = _book_isy(x)
+    return s_ / c if c != 0.0 else math.copysign(float("inf"), s_)
+
+def _book_isn_inv(y):
+    return 2.0 * math.asin(max(-1.0, min(1.0, 0.5 * float(y))))
+
+def _book_ics_inv(y):
+    return 2.0 * math.acos(max(-1.0, min(1.0, 0.5 * float(y))))
+
 def book_isn(x):
-    return 2.0 * math.sin(0.5 * float(x))
+    return _book_cyclic_isn(float(x))
 
 def book_ics(x):
-    return 2.0 * math.cos(0.5 * float(x))
+    # Compatibility companion name maps to the book X component.
+    return _book_isx(float(x))
+
+def book_isx(x):
+    return _book_isx(float(x))
+
+def book_isy(x):
+    return _book_isy(float(x))
 
 def book_isn_inv(y):
-    a = max(-1.0, min(1.0, 0.5 * float(y)))
-    return 2.0 * math.asin(a)
+    return _book_isn_inv(float(y))
 
 def book_ics_inv(y):
-    a = max(-1.0, min(1.0, 0.5 * float(y)))
-    return 2.0 * math.acos(a)
+    return _book_ics_inv(float(y))
 
 def ot_sin_via_isn(x):
-    return 0.5 * book_isn(2.0 * float(x))
+    # Forward trig equivalence is direct isy, not the legacy 2*sin(x/2) route.
+    return _book_isy(float(x))
 
 def ot_cos_via_ics(x):
-    return 0.5 * book_ics(2.0 * float(x))
+    return _book_isx(float(x))
+
+def ot_tan_via_isx_isy(x):
+    return _book_tan(float(x))
 
 def ot_asin_via_arcisn(y):
     y = max(-1.0, min(1.0, float(y)))
-    return 0.5 * book_isn_inv(2.0 * y)
+    return 0.5 * _book_isn_inv(2.0 * y)
 
 def ot_acos_via_arcics(y):
     y = max(-1.0, min(1.0, float(y)))
-    return 0.5 * book_ics_inv(2.0 * y)
+    return 0.5 * _book_ics_inv(2.0 * y)
 
 def vg_sin(x):
-    """Game/video sine: isn-route when Operator Theory is ON."""
     if OP_THEORY_ENABLED:
-        return ot_sin_via_isn(x)
+        return _book_isy(float(x))
     return math.sin(float(x))
 
 def vg_cos(x):
     if OP_THEORY_ENABLED:
-        return ot_cos_via_ics(x)
+        return _book_isx(float(x))
     return math.cos(float(x))
+
+def vg_tan(x):
+    if OP_THEORY_ENABLED:
+        return _book_tan(float(x))
+    return math.tan(float(x))
 
 def vg_asin(x):
     if OP_THEORY_ENABLED:
@@ -768,8 +863,6 @@ def vg_acos(x):
     if OP_THEORY_ENABLED:
         return ot_acos_via_arcics(x)
     return math.acos(max(-1.0, min(1.0, float(x))))
-
-
 
 def ot_band(x):
     ax = abs(float(x))
@@ -1042,12 +1135,14 @@ def classify_from_composition(
     randomizer_active: bool = False,
     phase_lock_active: bool = False,
     live_parametrics: Optional[str] = None,
+    seed_script: Optional[str] = None,
     global_algo_fingerprint: Optional[str] = None,
     global_algo: Optional[Dict[str, Any]] = None,
     step_algorithm_fingerprint: Optional[str] = None,
     step_algorithms: Optional[List[Dict[str, Any]]] = None,
     live_dj_goava: bool = False,
     live_dj_random: bool = False,
+    graph_scripts_fingerprint: Optional[str] = None,
 ) -> GameIdentity:
     """Map composition state → unique game identity (group action on Z/n factors).
 
@@ -1072,14 +1167,33 @@ def classify_from_composition(
         f"|G={int(bool(goava_active))}|RND={int(bool(randomizer_active))}"
         f"|PL={int(bool(phase_lock_active))}"
         f"|DJG={int(live_dj_goava)}|DJR={int(live_dj_random)}"
+        f"|GS={graph_scripts_fingerprint or '0'}"
         f"|GA={global_algo_fingerprint or '0'}"
         f"|SA={step_algorithm_fingerprint or '0'}"
     )
     if live_parametrics:
         fp_src += f"|lp={str(live_parametrics)[:120]}"
+    if seed_script:
+        fp_src += "|ss=" + hashlib.sha256(str(seed_script).encode("utf-8", "replace")).hexdigest()[:16]
     fingerprint = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
+    # SEED_MEDIA_20261111: same fingerprint family as audio/video exports.
+    try:
+        import seed_media_bridge as _smb
+        _pkt = _smb.identity_packet({"seed": seed, "seed_script": seed_script or ""})
+        # GROOVEBOX_R123_GAME_IDENTITY_KEEPS_COMPOSITION_20261119: the seed-media fingerprint is the
+        # cross-media FAMILY; the game identity is that family refined by the composition (bpm, length,
+        # rows, engines, graph scripts, algorithms). Previously the family replaced fp_src outright,
+        # so two different compositions on the same seed produced the same game.
+        _fam = str(_pkt.get("fingerprint") or "")[:16]
+        if _fam:
+            fingerprint = hashlib.sha256((_fam + "|" + fp_src).encode("utf-8")).hexdigest()[:16]
+    except Exception:
+        pass
 
-    g = GENRES[_mix(s, "genre") % len(GENRES)]
+    # Always open world. Other genres stay in the lattice for hooks, but the
+    # played mode is never a locked sigil/puzzle/arena objective.
+    g = "open_world"
+    top = "open_world"
     # CAMERA_CONTRACT_2026: WASD+mouse is the fixed control scheme for every
     # game (Game.perspective_move / mouse-aim, unconditional), but the *view*
     # only reads as "walking a 3D world" for first_person/third_person — the
@@ -1097,25 +1211,8 @@ def classify_from_composition(
         # first/third-person still reach a bit higher than 50% in total while
         # second_person/top_down/isometric stay fully reachable.
         cam = CAMERAS[_mix(s, "camera") % len(CAMERAS)]
-    # TOPOLOGY_CONTRACT_2026: open world is the primary agenda — give it the
-    # clear majority of seeds while hub_spoke / linear / arena / roguelike stay
-    # reachable so the whole lattice is still covered. These are the "ideal
-    # ratios" the constructor draws topology from — tune here, nowhere else,
-    # so gamemode selectivity stays centralized instead of re-derived per call
-    # site. OPEN_WORLD_SHARE also is what gates Game.free_play (see Game.__init__),
-    # so raising it means more seeds get genuine free-roam, no forced objective.
-    OPEN_WORLD_SHARE = 0.55   # fraction of seeds landing directly on open_world
-    HUB_SPOKE_SHARE = 0.20    # next slice landing on hub_spoke
-    # remaining (1 - OPEN_WORLD_SHARE - HUB_SPOKE_SHARE) fraction draws evenly
-    # from the full TOPOLOGIES lattice (which can itself re-roll open_world/
-    # hub_spoke, so their true totals run a bit higher than the shares above).
-    _topo_r = meum_game_residue(s, "topology_bias")
-    if _topo_r < OPEN_WORLD_SHARE:
-        top = "open_world"
-    elif _topo_r < OPEN_WORLD_SHARE + HUB_SPOKE_SHARE:
-        top = "hub_spoke"
-    else:
-        top = TOPOLOGIES[_mix(s, "topology") % len(TOPOLOGIES)]
+    # Topology is open world. The old share draw is kept only as a comment so
+    # a future change has the ratios; it no longer selects a locked mode.
     soc = SOCIAL[_mix(s, "social") % len(SOCIAL)]
     mood = MOODS[_mix(s, "mood") % len(MOODS)]
     online = soc == "online_multiplayer"
@@ -1142,8 +1239,9 @@ def classify_from_composition(
         f"hook_cam_{cam}",
         f"hook_top_{top}",
     ]
+    hooks.extend(f"interact_{name}" for name in INTERACTION_MECHANISMS)
     _gh = GENRE_HOOKS.get(g)
-    if _gh:
+    if _gh and "sigil" not in _gh:
         hooks.append(_gh)
     if goava_active:
         hooks.append("hook_goava_sine_portal")
@@ -1179,13 +1277,12 @@ def classify_from_composition(
     # so even the same seed yields a different objective/difficulty/level pack
     # whenever the composition changes — highest divergence, still deterministic.
     world_fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
-    objective = OBJECTIVES[_res_idx(s, f"objective|{world_fp}", len(OBJECTIVES))]
+    # No sigil mode. nexus is the old "clear the ring" objective; it is not drawn.
+    _objectives = tuple(o for o in OBJECTIVES if o != "nexus")
+    objective = _objectives[_res_idx(s, f"objective|{world_fp}", len(_objectives))]
     difficulty = DIFFICULTIES[_res_idx(s, f"difficulty|{world_fp}", len(DIFFICULTIES))]
     level_type = LEVEL_TYPES[_res_idx(s, f"level|{world_fp}", len(LEVEL_TYPES))]
-    # Sigils are a world mechanic, not a universal game skin.  Keep a
-    # deterministic count available for Nexus worlds, but non-Nexus worlds
-    # instantiate zero sigils unless explicitly opted in.
-    sigil_count = 5 + _res_idx(s, f"sigils|{world_fp}", 8)  # 5..12 for Nexus
+    sigil_count = 5 + _res_idx(s, f"sigils|{world_fp}", 8)  # 5..12
     world_fp = hashlib.sha256(
         f"{world_fp}|ob={objective}|df={difficulty}|lv={level_type}|s={sigil_count}"
         .encode("utf-8")
@@ -1198,7 +1295,7 @@ def classify_from_composition(
     if _sk_r < 0.55:
         software_kind = "videogame"
     else:
-        _idx = 1 + int((_sk_r - 0.55) / max(1e-9, 0.45) * (len(SOFTWARE_KINDS) - 1))
+        _idx = 1 + int((_sk_r - 0.55) / 0.45 * (len(SOFTWARE_KINDS) - 1))
         software_kind = SOFTWARE_KINDS[min(len(SOFTWARE_KINDS) - 1, max(1, _idx))]
 
     texture_family = TEXTURE_FAMILIES[_res_idx(s, f"tex|{fingerprint}", len(TEXTURE_FAMILIES))]
@@ -1253,6 +1350,169 @@ def classify_from_composition(
     )
 
 
+
+# ---------------------------------------------------------------------------
+# Deterministic exported-game compatibility kernels (2026-09-07)
+# These are also importable from the host module so the standalone template and
+# host regression surfaces share the same finite-seed semantics.
+# ---------------------------------------------------------------------------
+class SeedScribedGOAVA:
+    """Call-order-independent semantic selector with an explicit seed ledger."""
+    def __init__(self, seed):
+        self.seed = _safe_int_seed(seed)
+
+    def _r(self, namespace, key, action="value"):
+        return meum_game_residue(self.seed, f"{namespace}|{key}|{action}")
+
+    def choose(self, namespace, key, options):
+        opts = list(options or [])
+        if not opts:
+            raise ValueError("GOAVA choose() requires at least one option")
+        idx = min(len(opts) - 1, int(self._r(namespace, key, "choose") * len(opts)))
+        return opts[idx]
+
+    def value(self, namespace, key, lo=0.0, hi=1.0):
+        lo, hi = float(lo), float(hi)
+        return lo + (hi - lo) * self._r(namespace, key, "value")
+
+    def scribe(self, namespace, key, action, result):
+        return {"seed": self.seed, "label": f"{namespace}|{key}|{action}", "result": result}
+
+
+def goava(seed):
+    return SeedScribedGOAVA(seed)
+
+
+class SequenceInfluence:
+    """Finite sequence lengths -> deterministic motion/vibration controls."""
+    def __init__(self, seed, pattern_lengths=(8, 13, 21)):
+        self.seed = _safe_int_seed(seed)
+        self.pattern_lengths = tuple(max(1, int(x)) for x in (pattern_lengths or (8, 13, 21)))
+
+    def update(self, t):
+        tt = max(0.0, float(t))
+        step = int(math.floor(tt))
+        plen = self.pattern_lengths[step % len(self.pattern_lengths)]
+        phase = (tt % plen) / float(plen)
+        r = meum_game_residue(self.seed, f"sequence:{step}:{plen}")
+        motion = 0.18 + 0.82 * (0.5 + 0.5 * math.sin(math.tau * phase + math.tau * r))
+        vibration = 0.04 + 0.46 * (0.5 + 0.5 * math.cos(math.tau * phase * MEUM + math.tau * r))
+        return {
+            "step": step,
+            "pattern": plen,
+            "phase": phase,
+            "motion": max(0.0, min(1.0, motion)),
+            "vibration": max(0.0, min(0.5, vibration)),
+        }
+
+
+class TemporalSeedDynamics:
+    """Deterministic build -> modulate -> stabilize temporal field."""
+    def __init__(self, seed):
+        self.seed = _safe_int_seed(seed)
+        self.stage = "build"
+        self.intensity = 0.0
+
+    def field(self, label, t):
+        tt = max(0.0, float(t))
+        phase = tt % 96.0
+        if phase < 16.0:
+            self.stage = "build"
+            local = phase / 16.0
+            gain = 0.25 + 0.75 * local
+        elif phase < 64.0:
+            self.stage = "modulate"
+            local = (phase - 16.0) / 48.0
+            gain = 0.72 + 0.28 * (0.5 + 0.5 * math.sin(math.tau * local))
+        else:
+            self.stage = "stabilize"
+            local = (phase - 64.0) / 32.0
+            gain = 1.0 - 0.35 * local
+        r = meum_game_residue(self.seed, f"temporal:{label}:{int(tt)}")
+        wave = math.sin(math.tau * (tt * MEUM_INV / 32.0 + r))
+        self.intensity = max(0.0, min(1.0, gain))
+        return self.intensity * wave
+
+
+class ScenographLite:
+    """Host-visible compact mirror used by the deterministic sequence tests."""
+    def __init__(self, seed, n=12, goava=False, topology="open_world"):
+        self.seed = _safe_int_seed(seed)
+        self.n = max(1, int(n))
+        self.beat = 0.0
+        self.sequence_control = SequenceInfluence(self.seed)
+        self.layers = [
+            {"yaw": math.tau * meum_game_residue(self.seed, f"compat:yaw:{i}"), "on": True}
+            for i in range(self.n)
+        ]
+
+    def tick(self, dt, audio_rms=0.2):
+        dt = max(0.0, float(dt))
+        self.beat += dt * 2.0
+        seq = self.sequence_control.update(self.beat)
+        for i, layer in enumerate(self.layers):
+            layer["yaw"] = (layer["yaw"] + dt * seq["motion"] * (0.25 + (i + 1) / max(1, self.n))) % math.tau
+        return self.layers
+
+
+class MusicBed:
+    """Host-visible compact mirror with deterministic GOAVA mutual coupling."""
+    def __init__(self, seed, bpm=120, bars=32, **kwargs):
+        self.seed = _safe_int_seed(seed)
+        self.bpm = float(bpm)
+        self.bars = int(bars)
+        self.phase = 0.0
+        self.sequence_control = SequenceInfluence(self.seed)
+        self.sequence_vibration = 0.0
+        self.dj_goava = bool(kwargs.get("dj_goava", False))
+        try:
+            activation = float(kwargs.get("goava_activation", 1.0 if self.dj_goava else 0.0))
+        except Exception:
+            activation = 1.0 if self.dj_goava else 0.0
+        self.goava_activation = max(0.0, min(1.0, activation)) if self.dj_goava else 0.0
+        self.last_cross_media = {"goava_activation": self.goava_activation,
+                                 "mutual_coupling": 0.0, "composition_coupling": 0.0,
+                                 "energy": 0.0, "phase": 0.0}
+
+    def step(self, dt):
+        dt = max(0.0, float(dt))
+        self.phase = (self.phase + dt * (self.bpm / 60.0) * math.tau) % math.tau
+        seq = self.sequence_control.update(self.phase / math.tau * max(1, self.bars))
+        self.sequence_vibration = float(seq["vibration"])
+        phase = self.phase * MEUM
+        # A deterministic three-voice GOAVA lattice; each sine modulates both
+        # others, and the sequence vibration cross-modulates the complete set.
+        phases = [phase, phase * (1.0 + 0.5 * MEUM_INV), phase * (1.0 + 0.5 * MEUM)]
+        activation = self.goava_activation
+        coupling = 0.18 * activation
+        drive = max(-1.0, min(1.0, self.sequence_vibration))
+        vals = []
+        for i, p0 in enumerate(phases):
+            mutual = sum(math.sin(p1 - p0) for j, p1 in enumerate(phases) if j != i) / 2.0
+            vals.append(math.sin(p0 + coupling * (mutual + 0.35 * drive * math.sin(p0))))
+        sample = sum(vals) / 3.0
+        self.last_cross_media = {"goava_activation": activation,
+                                 "mutual_coupling": coupling,
+                                 "composition_coupling": coupling * 0.35 * drive,
+                                 "energy": abs(sample), "phase": self.phase / math.tau,
+                                 "partial_count": 3}
+        sample *= 0.45 + self.sequence_vibration
+        return max(-1.0, min(1.0, sample))
+
+
+class ProceduralWorldRenderer:
+    """Topology guard mirror retained for generated-game regression inspection."""
+    def __init__(self, topology="open_world"):
+        self.topology = topology
+
+    def draw(self, p, project, cx, cy, R):
+        topo = str(getattr(self, "topology", "open_world") or "open_world").lower()
+        out = []
+        for mi in range(34 if topo == "open_world" else 18):
+            out.append(mi)
+        return out
+
+
 # ---------------------------------------------------------------------------
 # Generated-game template. Built with placeholder tokens (__TOKEN__) and plain
 # string substitution instead of an f-string, so the body's own braces stay
@@ -1261,14 +1521,9 @@ def classify_from_composition(
 # ---------------------------------------------------------------------------
 
 _GAME_TEMPLATE = r'''#!/usr/bin/env python3
-# Groovebox Video-Game Package
+# Auto-generated by Groovebox Video-Game Generator
 # Deterministic unique non-redundant game from composition seed __SEED__
 # Fingerprint: __FINGERPRINT__
-# Equations (proof of concept — same lattice as host audio/visual):
-#   M = Meum, Phi = golden ratio, r(s,k) = unit residue from blake2b(s|k)
-#   audio: y = sum_h (Mn/h) W(phi * h) * AM * (1+FM) with free rates/depths
-#   visual: Pi(r(s,.), kind_i, X_audio) — pure camera projection, no visual RNG
-#   chunks: (s,cx,cz,lod) -> props | silhouette | residual billboard
 # This package ships a PyQt6 control panel and, for every multiplayer game,
 # simultaneous host/client networking (stdlib socket + threads). The host is
 # authoritative; clients connect, stream orbit steering + chat, and reconcile
@@ -1280,7 +1535,7 @@ __TITLE__
   social=__SOCIAL__  mood=__MOOD__  online=__ONLINE__
 """
 from __future__ import annotations
-import csv, gzip, hashlib, io, json, math, os, queue, socket, struct, sys, threading, time, wave, zlib
+import csv, gzip, hashlib, io, json, math, os, queue, socket, struct, sys, tempfile, threading, time, wave, zlib
 
 from visual_determinism import fibonacci_view, select_views, visual_signal_id
 try:
@@ -1341,43 +1596,86 @@ def set_operator_theory(enabled):
 def operator_theory_enabled():
     return OP_THEORY_ENABLED
 
+# GROOVEBOX_R23R_GAME_BOOK_TRIG_20261101: the book series behind isn/ics/isx/isy were
+# referenced but never defined (NameError in game graph scripts and Operator Theory
+# mode). Same scalar series as groovebox.series_cyclic_isn / series_book_isx / isy.
+_BOOK_PI = math.pi
+
+def _book_cyclic_isn(x):
+    a = ((float(x) + _BOOK_PI) % (2.0 * _BOOK_PI)) - _BOOK_PI
+    term = a * a / 2.0; out = term; a2 = a * a
+    for n in range(2, 33):
+        term *= -(a2) / ((2.0 * n - 1.0) * (2.0 * n))
+        out += term
+    return out
+
+def _book_isx(x):
+    return 1.0 - _book_cyclic_isn(float(x))
+
+def _book_isy(x):
+    return 1.0 - _book_cyclic_isn(float(x) - _BOOK_PI / 2.0)
+
+def _book_tan(x):
+    c = _book_isx(x); s_ = _book_isy(x)
+    return s_ / c if c != 0.0 else math.copysign(float("inf"), s_)
+
+def _book_isn_inv(y):
+    return 2.0 * math.asin(max(-1.0, min(1.0, 0.5 * float(y))))
+
+def _book_ics_inv(y):
+    return 2.0 * math.acos(max(-1.0, min(1.0, 0.5 * float(y))))
+
 def book_isn(x):
-    return 2.0 * math.sin(0.5 * float(x))
+    return _book_cyclic_isn(float(x))
 
 def book_ics(x):
-    return 2.0 * math.cos(0.5 * float(x))
+    # Compatibility companion name maps to the book X component.
+    return _book_isx(float(x))
+
+def book_isx(x):
+    return _book_isx(float(x))
+
+def book_isy(x):
+    return _book_isy(float(x))
 
 def book_isn_inv(y):
-    a = max(-1.0, min(1.0, 0.5 * float(y)))
-    return 2.0 * math.asin(a)
+    return _book_isn_inv(float(y))
 
 def book_ics_inv(y):
-    a = max(-1.0, min(1.0, 0.5 * float(y)))
-    return 2.0 * math.acos(a)
+    return _book_ics_inv(float(y))
 
 def ot_sin_via_isn(x):
-    return 0.5 * book_isn(2.0 * float(x))
+    # Forward trig equivalence is direct isy, not the legacy 2*sin(x/2) route.
+    return _book_isy(float(x))
 
 def ot_cos_via_ics(x):
-    return 0.5 * book_ics(2.0 * float(x))
+    return _book_isx(float(x))
+
+def ot_tan_via_isx_isy(x):
+    return _book_tan(float(x))
 
 def ot_asin_via_arcisn(y):
     y = max(-1.0, min(1.0, float(y)))
-    return 0.5 * book_isn_inv(2.0 * y)
+    return 0.5 * _book_isn_inv(2.0 * y)
 
 def ot_acos_via_arcics(y):
     y = max(-1.0, min(1.0, float(y)))
-    return 0.5 * book_ics_inv(2.0 * y)
+    return 0.5 * _book_ics_inv(2.0 * y)
 
 def vg_sin(x):
     if OP_THEORY_ENABLED:
-        return ot_sin_via_isn(x)
+        return _book_isy(float(x))
     return math.sin(float(x))
 
 def vg_cos(x):
     if OP_THEORY_ENABLED:
-        return ot_cos_via_ics(x)
+        return _book_isx(float(x))
     return math.cos(float(x))
+
+def vg_tan(x):
+    if OP_THEORY_ENABLED:
+        return _book_tan(float(x))
+    return math.tan(float(x))
 
 def vg_asin(x):
     if OP_THEORY_ENABLED:
@@ -1404,6 +1702,149 @@ HOTSEAT_INVITES = json.loads(__INVITES_JSON__)
 HOW_TO_PLAY = __HOWTO_TEXT__
 USER_SEED = __SEED__
 
+def seed_script_channels(seed_script, t=0.0):
+    import ast as _ast, re as _re
+    raw = str(seed_script or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    env = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
+    env.update({"t": float(t), "MEUM": MEUM, "PHI": PHI, "pi": math.pi, "tau": math.tau, "abs": abs, "min": min, "max": max, "sum": sum, "range": range})
+    env.update({
+        "zeta": lambda q: sum(1.0/(k**max(1.000001,float(q))) for k in range(1,65)),
+        "eta": lambda q: sum(((-1.0)**(k-1))/(k**max(0.05,float(q))) for k in range(1,97)),
+        "dirichlet_l": lambda q, mod=3: sum((0.0 if k%max(2,int(abs(mod)))==0 else (1.0 if (k%max(2,int(abs(mod))))%2 else -1.0))/(k**max(0.05,float(q))) for k in range(1,97)),
+        "lfunction": lambda q, mod=3: sum((0.0 if k%max(2,int(abs(mod)))==0 else (1.0 if (k%max(2,int(abs(mod))))%2 else -1.0))/(k**max(0.05,float(q))) for k in range(1,97)),
+    })
+    env.update({"cartesian": lambda x,y,z=0.0:(float(x),float(y),float(z)), "parametric": lambda x,y,z=0.0:(float(x),float(y),float(z)), "polar": lambda r,th:(float(r)*math.cos(float(th)),float(r)*math.sin(float(th))), "cylindrical": lambda r,th,z=0.0:(float(r)*math.cos(float(th)),float(r)*math.sin(float(th)),float(z)), "spherical": lambda r,th,ph:(float(r)*math.sin(float(ph))*math.cos(float(th)),float(r)*math.sin(float(ph))*math.sin(float(th)),float(r)*math.cos(float(ph)))})
+    env.update({
+        "cartesian": lambda x,y,z=0.0: (float(x),float(y),float(z)),
+        "parametric": lambda x,y,z=0.0: (float(x),float(y),float(z)),
+        "polar": lambda r,th: (float(r)*math.cos(float(th)), float(r)*math.sin(float(th))),
+        "cylindrical": lambda r,th,z=0.0: (float(r)*math.cos(float(th)), float(r)*math.sin(float(th)),float(z)),
+        "spherical": lambda r,th,ph: (float(r)*math.sin(float(ph))*math.cos(float(th)), float(r)*math.sin(float(ph))*math.sin(float(th)), float(r)*math.cos(float(ph))),
+    })
+    lines = [ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    try:
+        last = lines[-1].strip(); body = list(lines)
+        if last.lower().startswith("return "): body[-1] = f"_result = ({last[7:].strip()})"
+        elif not _re.match(r"^(if|elif|else|for|while|def|class|with|try|except|finally)\b", last) and not _re.match(r"^[A-Za-z_]\w*\s*(?:\+=|-=|\*=|/=|%=|=)(?!=)", last): body[-1] = f"_result = ({last})"
+        local = dict(env); local["_result"] = None
+        import ot_script_math as _otm   # GROOVEBOX_R23R_OT_SCRIPT_DIVISION_20261103
+        exec(_otm.compile_script("\n".join(body), "<game-seed>", "exec", local), _otm.install({"__builtins__": {}}), local)
+        result = local.get("_result"); vals = list(result) if isinstance(result, (list, tuple)) else ([result] if isinstance(result, (int, float)) else [])
+        vals = [float(v) for v in vals if isinstance(v,(int,float)) and math.isfinite(float(v))]
+        x,y,z = local.get("x"),local.get("y"),local.get("z")
+        if x is None and local.get("r") is not None and local.get("theta") is not None: x=local["r"]*math.cos(local["theta"]); y=local["r"]*math.sin(local["theta"])
+        if x is None and len(vals)>=2: x,y=vals[0],vals[1]; z=vals[2] if len(vals)>=3 else z
+        x,y,z=float(x or 0),float(y or 0),float(z or 0)
+        scalar=(0.50*x+0.35*y+0.15*z)/(1+0.50*abs(x)+0.35*abs(y)+0.15*abs(z)) if (x or y or z) else (float(vals[0]) if vals else 0.0)
+        return {"scalar":scalar,"x":x,"y":y,"z":z,"values":vals}
+    except Exception:
+        return {"scalar":0.0,"x":0.0,"y":0.0,"z":0.0,"values":[]}
+
+
+# FULL_GRAPH_SCRIPT_CONTEXT_2026 ---------------------------------------------
+def composition_graph_context(t=0.0, slot=0):
+    """One graph-variable contract shared with the host Groovebox."""
+    sc = seed_script_channels(COMPOSITION_META.get("seed_script", ""), t)
+    x, y, z = float(sc.get("x", 0.0)), float(sc.get("y", 0.0)), float(sc.get("z", 0.0))
+    seed = float(COMPOSITION_META.get("seed", USER_SEED) or USER_SEED)
+    radius = math.sqrt(x*x + y*y + z*z)
+    angle = math.atan2(y, x)
+    ctx = {
+        "t": float(t), "t_norm": float(t) % 1.0,
+        "x": x, "y": y, "z": z, "seed": seed,
+        "seed_w": (abs(seed) % 1.0) if abs(seed) > 1.0 else abs(seed),
+        "graph_x": x, "graph_y": y, "graph_z": z,
+        "graph_scalar": float(sc.get("scalar", 0.0)), "graph_radius": radius,
+        "graph_angle": angle, "graph_energy": math.tanh(0.5*(x*x+y*y+z*z)),
+        "graph_curvature": math.tanh(abs(x*y+y*z+z*x)),
+        "graph_phase": math.fmod(float(t)+angle, math.tau),
+        "graph_u": 0.5+0.5*math.tanh(x), "graph_v": 0.5+0.5*math.tanh(y), "graph_w": 0.5+0.5*math.tanh(z),
+        "graph_index": 0, "graph_count": max(1, int(COMPOSITION_META.get("playlist_rows", 1) or 1)),
+        "graph_slot": int(slot), "sequence_index": 1, "step_index": 0,
+        "domain_value": 0.0, "domain_weight": 1.0,
+        "bpm": float(COMPOSITION_META.get("bpm", BPM) or BPM), "sample_rate": 44100.0,
+        "graph_vector": (x, y, z),
+    }
+    return ctx
+
+
+def graph_script_channels(script, t=0.0, slot=0, name="", function_names=("evaluate_wave", "global_script", "evaluate", "main")):
+    """Evaluate host-authored Instrument/Algorithm graph scripts in the game."""
+    import ast as _ast, inspect as _inspect
+    raw = str(script or "").strip()
+    if not raw:
+        return {}
+    ctx = composition_graph_context(t, slot)
+    env = dict(ctx)
+    env.update({
+        "graph": type("Graph", (), ctx)(), "abs": abs, "min": min, "max": max, "sum": sum, "len": len,
+        "range": range, "float": float, "int": int, "bool": bool, "round": round,
+        "sin": vg_sin, "cos": vg_cos, "tan": vg_tan, "isn": book_isn, "ics": book_ics, "isx": book_isx, "isy": book_isy,
+        "ot_sin_vec_equiv": vg_sin, "ot_cos_vec_equiv": vg_cos,
+        "sqrt": math.sqrt, "exp": math.exp, "log": math.log, "log2": math.log2,
+        "atan2": math.atan2, "floor": math.floor, "ceil": math.ceil,
+        "pi": math.pi, "tau": math.tau, "e": math.e, "MEUM": MEUM, "PHI": PHI,
+        "MEUM_INV": 1.0/MEUM, "MEUM_NORM": MEUM-1.0,
+        "name": str(name), "i": int(slot),
+    })
+    local = {"__builtins__": {}}
+    local.update(env)
+    try:
+        import ot_script_math as _otm
+        exec(_otm.compile_script(raw, "<groovebox-game-graph-script>", "exec", local), local, local)
+    except Exception:
+        return {}
+    result = None
+    for fname in function_names:
+        fn = local.get(fname)
+        if not callable(fn):
+            continue
+        try:
+            sig = _inspect.signature(fn); kwargs = {}
+            for pname, par in sig.parameters.items():
+                if pname == "name": kwargs[pname] = str(name)
+                elif pname == "i": kwargs[pname] = int(slot)
+                elif pname in local: kwargs[pname] = local[pname]
+                elif par.default is not _inspect._empty: continue
+                else: raise KeyError(pname)
+            result = fn(**kwargs); break
+        except Exception:
+            continue
+    if result is None:
+        return {}
+    if isinstance(result, dict):
+        return {str(k): float(v) for k,v in result.items() if isinstance(v,(int,float)) and math.isfinite(float(v))}
+    if isinstance(result, (list,tuple)):
+        vals=[float(v) for v in result if isinstance(v,(int,float)) and math.isfinite(float(v))]
+        out={"scalar": vals[0]} if vals else {}
+        if len(vals)>=2: out.update({"x":vals[0],"y":vals[1]})
+        if len(vals)>=3: out["z"]=vals[2]
+        return out
+    if isinstance(result,(int,float)) and math.isfinite(float(result)):
+        return {"scalar":float(result)}
+    return {}
+
+
+def composition_script_channels(t=0.0, slot=0):
+    """Combine the selected Instrument script and applied Algorithm script."""
+    out = {}
+    scripts = COMPOSITION_META.get("instrument_scripts", {}) or {}
+    names = sorted(scripts)
+    if names:
+        name = names[int(slot) % len(names)]
+        out.update(graph_script_channels(scripts.get(name, ""), t, slot, name))
+    gas = COMPOSITION_META.get("global_algo", {}) or {}
+    if bool(gas.get("apply_enabled", False)) and str(gas.get("script") or "").strip():
+        ar = graph_script_channels(str(gas.get("script") or ""), t, slot, names[int(slot)%len(names)] if names else "", ("global_script","evaluate_wave","evaluate","main"))
+        mix = max(0.0, min(1.0, float((gas.get("params") or {}).get("mix", 0.35) or 0.35)))
+        for k,v in ar.items():
+            out[k] = float(out.get(k, 0.0)) + mix*float(v)
+    if bool(COMPOSITION_META.get("live_dj_random", False)) and str(COMPOSITION_META.get("live_dj_random_script") or "").strip():
+        rr = graph_script_channels(str(COMPOSITION_META.get("live_dj_random_script") or ""), t, slot, "RAND PARAM", ("global_script","evaluate_wave","evaluate","main"))
+        for k,v in rr.items():
+            out[k] = float(out.get(k, 0.0)) + 0.35*float(v)
+    return out
+
 # ---------------------------------------------------------------------------
 # Optional UI framework (scene viewport + control panel). Only the standard
 # library is required to *run* a session: without PyQt6 the game plays the
@@ -1412,24 +1853,24 @@ USER_SEED = __SEED__
 # two shared (Python / PyQt6) system dependencies.
 # ---------------------------------------------------------------------------
 try:
-    from PyQt6.QtCore import QTimer, Qt, QPointF, QRectF
-    from PyQt6.QtGui import QPainter, QColor, QFont, QPen, QBrush, QPolygonF, QImage, QLinearGradient, QCursor, QPainterPath
+    from PyQt6.QtCore import QTimer, Qt, QPointF, QRect, QUrl, QEvent
+    from PyQt6.QtGui import QPainter, QColor, QFont, QPen, QBrush, QPolygonF, QImage
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
         QPushButton, QLineEdit, QPlainTextEdit, QSpinBox, QCheckBox, QFrame,
         QSizePolicy, QGroupBox, QMessageBox, QInputDialog, QProgressBar,
-        QSplitter, QTabWidget, QListWidget, QListWidgetItem, QDialog, QDialogButtonBox,
-        QComboBox,
+        QSplitter,
     )
+    try:
+        from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
+        HAS_MEDIA_UI = True
+    except Exception:
+        QMediaPlayer = QAudioOutput = QVideoSink = None
+        HAS_MEDIA_UI = False
     HAS_UI = True
 except Exception:
     HAS_UI = False
-try:
-    import sounddevice as sd
-    HAS_AUDIO = True
-except Exception:
-    sd = None
-    HAS_AUDIO = False
+    HAS_MEDIA_UI = False
 
 
 def _mix(seed, label):
@@ -1452,36 +1893,337 @@ def _residue(seed, label):
     i = int.from_bytes(hashlib.sha256(blob).digest()[:8], "big")
     return (i % 10_000_000) / 10_000_000.0
 
-class GOAVASeedRandomizer:
-    VERSION = "goava-scribe/1"
-    def __init__(self, seed): self.seed=_safe_int_seed(seed)&0x7FFFFFFF
-    def label(self, namespace, key=None, op="value"): return f"{namespace}|{'' if key is None else key}|{op}"
-    def residue(self, namespace, key=None, op="value"): return float(_residue(self.seed,self.label(namespace,key,op)))
-    def value(self, namespace, key=None, lo=0.0, hi=1.0, op="value"):
-        a,b=float(lo),float(hi)
-        if not(math.isfinite(a) and math.isfinite(b)): a,b=0.0,1.0
-        if b<a: a,b=b,a
-        return a+(b-a)*self.residue(namespace,key,op)
-    def index(self, namespace, key, size, op="index"):
-        n=max(0,int(size)); return 0 if n<=1 else min(n-1,int(self.residue(namespace,key,op)*n))
-    def choose(self, namespace, key, options, op="choose"):
-        vals=list(options or []); return None if not vals else vals[self.index(namespace,key,len(vals),op)]
-    def weighted(self, namespace, key, options, op="weighted"):
-        vals=list(options or []); clean=[]; total=0.0
-        for item in vals:
-            try: w=max(0.0,float(item[1]))
-            except Exception: w=0.0
-            clean.append((item[0],w)); total+=w
-        if not clean: return None
-        if total<=0: return clean[self.index(namespace,key,len(clean),op)][0]
-        x=self.residue(namespace,key,op)*total
-        for item,w in clean:
-            x-=w
-            if x<0: return item
-        return clean[-1][0]
-    def signed(self, namespace, key, magnitude=1.0, op="signed"): return (self.residue(namespace,key,op)*2.0-1.0)*abs(float(magnitude))
-    def scribe(self, namespace, key, operation, result): return {"version":self.VERSION,"seed":self.seed,"namespace":str(namespace),"key":str(key),"operation":str(operation),"label":self.label(namespace,key,operation),"result":result}
-def goava(seed): return GOAVASeedRandomizer(seed)
+def _game_ot_enabled():
+    return bool(OP_THEORY_ENABLED)
+
+def ot_band(x):
+    ax=abs(float(x))
+    if ax<=1.0: return 1.0
+    if ax<=2.0: return 2.0
+    if ax<=3.0: return 3.0
+    return 1.0
+
+def _g_fractal_add(a,b): return float(a)+float(b)
+def _g_fractal_mul(a,b): return float(a)*float(b)
+def _g_fractal_pow(a,b):
+    try: return math.pow(float(a),float(b))
+    except Exception: return 0.0
+def _g_fractal_root(x,n=2.0):
+    try: return math.pow(max(float(x),0.0),1.0/(float(n) or 2.0))
+    except Exception: return 0.0
+
+ESKI_FRACTAL_SET_NAMES=("divergent_space","wormhole","wormhill","worms","star","starburst")
+def eski_fractal_eval(set_name,x,c):
+    name=(set_name or "wormhill").lower().strip().replace(" ","_"); x=float(x); c=float(c)
+    try:
+        if name.startswith("divergent"): y=_g_fractal_add(_g_fractal_mul(x,c),c)
+        elif name.startswith("wormhole"): y=_g_fractal_add(_g_fractal_pow(x,c),x)
+        elif name.startswith("wormhill"): y=_g_fractal_add(x,c)
+        elif name.startswith("worms"): y=_g_fractal_mul(c,_g_fractal_root(max(x,0.0),2.0))
+        elif name=="star" or name.startswith("star_set"): y=_g_fractal_pow(c,x)
+        elif name.startswith("starburst"): y=_g_fractal_mul(_g_fractal_root(max(c,0.0),2.0),x)
+        else: y=_g_fractal_add(x,c)
+    except Exception: y=0.0
+    if not math.isfinite(y): y=0.0
+    return float(y)
+
+def eski_fractal_pick(seed_key,sequential_nums=None,playlist_hash=0):
+    seq=list(sequential_nums or []) or [float(seed_key or 0)]; mean=sum(abs(float(v)) for v in seq)/max(1,len(seq)); fold=abs(float(seq[0])*MEUM)%1.0
+    h=(int(seed_key or 0) ^ (int(playlist_hash or 0)&0x7fffffff)); h^=int(fold*1000)&0xffff; h^=int(mean*100)&0xffff
+    return ESKI_FRACTAL_SET_NAMES[h%len(ESKI_FRACTAL_SET_NAMES)]
+
+def compositional_xyz(seed,sequential_nums=None,t=0.0,slot=0):
+    seq=list(sequential_nums or []) or [float(seed or 0.0)]; s=float(seed or 0.0); t=float(t); i=int(slot)&0x7fff
+    x=((seq[0] if seq else s)*MEUM_INV+i*PHI_INV+t*0.01)%2.0-1.0
+    y=((seq[1] if len(seq)>1 else s*MEUM)*MEUM_INV+i*MEUM+t*0.013)%2.0-1.0
+    z=((seq[2] if len(seq)>2 else s*PHI)*MEUM_INV+i*0.07+t*0.008)%2.0-1.0
+    return float(x),float(y),float(z)
+
+def eski_fractal_iterate_z(set_name,x,y,z0,c,max_iter=None):
+    max_iter=max(1,min(12,int(max_iter if max_iter is not None else ESKI_FRACTAL_MAX_ITER))); z=float(z0); zs=[]; escaped=False
+    for _ in range(max_iter):
+        z=eski_fractal_eval(set_name,float(x)+MEUM*float(y)+z,float(c)); zs.append(z)
+        if abs(z)>8.0: escaped=True; break
+    return zs,len(zs),escaped
+
+def instrument_geometry_mode(slot,phase,xyz,flags=None,fractal_set=None):
+    flags=dict(flags or {}); x,y,z=xyz if xyz and len(xyz)>=3 else (0.0,0.0,0.0); ph=float(phase)%math.tau
+    near=min(min(abs(ph),abs(ph-math.tau)),abs(ph-math.pi))/math.pi; snap=1.0-near; geo=(abs(float(x))+abs(float(y))+abs(float(z)))/3.0
+    w={"lattice":0.45+0.25*(1.0-geo),"book_set":0.20+0.20*geo,"phase_lock":0.08*(1.5 if flags.get("phase_lock") else 0.4),"scatter":0.08*(1.5 if flags.get("randomizer") else 0.4),"goava":0.08*1.6*(1.0 if flags.get("goava") else float(flags.get("goava_bleed",GOAVA_OFF_BLEED)))}
+    if snap>0.65: w["lattice" if int(slot)%2==0 else "book_set"]+=0.20*snap
+    else: w["lattice"]=w["lattice"]*(1.0-0.3*near)+w["book_set"]*0.15*near
+    ss=sum(w.values()) or 1.0
+    for k in list(w): w[k]=float(w[k]/ss)
+    w.update({"snap":float(snap),"near_phase_point":bool(snap>0.65),"fractal_set":fractal_set or "","slot":int(slot)})
+    return w
+
+class SpriteGrammar:
+    PARTS=("core","ring","panel","wing","engine","crystal","antenna","window","spike","orb")
+    def __init__(self,seed): self.seed=_safe_int_seed(seed)
+    def entity(self,kind,index=0):
+        n=3+int(5*_residue(self.seed,f"sprite:n:{kind}:{index}"))
+        return {"kind":kind,"parts":[self.PARTS[int(_residue(self.seed,f"sprite:{kind}:{index}:{j}")*len(self.PARTS))%len(self.PARTS)] for j in range(n)],"scale":0.5+2.5*_residue(self.seed,f"sprite:s:{kind}:{index}"),"phase":math.tau*_residue(self.seed,f"sprite:p:{kind}:{index}")}
+    def encounter(self,index): return self.entity(f"encounter_{index%17}",index)
+
+# Deterministic compatibility kernels carried inside every exported game.
+def _vadd(a,b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
+def _vsub(a,b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
+def _vmul(a,k): return (a[0]*k, a[1]*k, a[2]*k)
+def _vdot(a,b): return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+def _vlen(a): return math.sqrt(max(0.0, _vdot(a,a)))
+def _vnorm(a):
+    n=_vlen(a)
+    return (a[0]/n,a[1]/n,a[2]/n) if n != 0.0 else (0.0,1.0,0.0)
+def _vcross(a,b): return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+
+class SeedScribedGOAVA:
+    def __init__(self, seed): self.seed=_safe_int_seed(seed)
+    def _r(self, namespace, key, action="value"):
+        return _residue(self.seed, f"{namespace}|{key}|{action}")
+    def choose(self, namespace, key, options):
+        opts=list(options or [])
+        if not opts: raise ValueError("GOAVA choose() requires at least one option")
+        return opts[min(len(opts)-1, int(self._r(namespace,key,"choose")*len(opts)))]
+    def value(self, namespace, key, lo=0.0, hi=1.0):
+        lo,hi=float(lo),float(hi); return lo+(hi-lo)*self._r(namespace,key,"value")
+    def scribe(self, namespace, key, action, result):
+        return {"seed":self.seed,"label":f"{namespace}|{key}|{action}","result":result}
+
+def goava(seed): return SeedScribedGOAVA(seed)
+
+class SequenceInfluence:
+    def __init__(self, seed, pattern_lengths=(8,13,21)):
+        self.seed=_safe_int_seed(seed)
+        self.pattern_lengths=tuple(max(1,int(x)) for x in (pattern_lengths or (8,13,21)))
+    def update(self,t):
+        tt=max(0.0,float(t)); step=int(math.floor(tt)); plen=self.pattern_lengths[step%len(self.pattern_lengths)]
+        phase=(tt%plen)/float(plen); r=_residue(self.seed,f"sequence:{step}:{plen}")
+        motion=0.18+0.82*(0.5+0.5*vg_sin(math.tau*phase+math.tau*r))
+        vibration=0.04+0.46*(0.5+0.5*vg_cos(math.tau*phase*MEUM+math.tau*r))
+        # FULL_GRAPH_SCRIPT_CONTEXT_2026: the same authored graph that moves
+        # audio/video also changes the gameplay motion/vibration field.
+        gc=composition_script_channels(tt, step % 12)
+        drive=float(gc.get("speed",gc.get("drive",gc.get("wave",gc.get("scalar",0.0)))) or 0.0)
+        world=float(gc.get("world_z",gc.get("z",0.0)) or 0.0)
+        motion *= 1.0 + 0.12*max(-1.0,min(1.0,drive))
+        vibration += 0.04*max(-1.0,min(1.0,world))
+        return {"step":step,"pattern":plen,"phase":phase,"motion":max(0.0,min(1.0,motion)),"vibration":max(0.0,min(0.5,vibration)),"graph_drive":drive,"graph_world_z":world}
+
+class TemporalSeedDynamics:
+    def __init__(self, seed): self.seed=_safe_int_seed(seed); self.stage="build"; self.intensity=0.0
+    def field(self,label,t):
+        tt=max(0.0,float(t)); phase=tt%96.0
+        if phase<16.0: self.stage="build"; local=phase/16.0; gain=0.25+0.75*local
+        elif phase<64.0: self.stage="modulate"; local=(phase-16.0)/48.0; gain=0.72+0.28*(0.5+0.5*vg_sin(math.tau*local))
+        else: self.stage="stabilize"; local=(phase-64.0)/32.0; gain=1.0-0.35*local
+        r=_residue(self.seed,f"temporal:{label}:{int(tt)}"); wave=vg_sin(math.tau*(tt*MEUM_INV/32.0+r))
+        self.intensity=max(0.0,min(1.0,gain)); return self.intensity*wave
+
+class FeatureGrammar:
+    """An L-system of L-systems of generated features (GROOVEBOX_R23R_FEATURE_LSYSTEMS_20261101).
+
+    Only two kinds of form are predefined: GOAVA polygons and Fractal Seed trees.
+    Everything else is generated from the seed: an alphabet of feature symbols,
+    each with its own rewriting rule that refers to other symbols (so any feature
+    is composed of, or alludes to, other features at any depth); a world-level
+    derivation that a turtle walks to place features in the open world; and each
+    placed feature's own derivation, drawn recursively. Features are interactive:
+    E detaches a branch (you carry it), X attaches what you carry, Z transmutes
+    (one more rewriting step of the feature's own grammar).
+    """
+    MAX_LEN = 240
+
+    def __init__(self, seed):
+        s = _safe_int_seed(seed)
+        self.seed = s
+        n = 4 + int(4 * _residue(s, "fg:n"))
+        self.symbols = [chr(65 + i) for i in range(n)]
+        self.kinds, self.rules = {}, {}
+        for i, c in enumerate(self.symbols):
+            if _residue(s, f"fg:k:{c}") < 0.5:
+                self.kinds[c] = ("goava", 3 + int(6 * _residue(s, f"fg:sides:{c}")))
+            else:
+                self.kinds[c] = ("tree", 2 + int(3 * _residue(s, f"fg:br:{c}")))
+            parts = ["F"]
+            for j in range(2 + int(4 * _residue(s, f"fg:len:{c}"))):
+                v = _residue(s, f"fg:r:{c}:{j}")
+                other = self.symbols[int(_residue(s, f"fg:o:{c}:{j}") * n) % n]
+                if v < 0.22: parts.append("F")
+                elif v < 0.38: parts.append("+")
+                elif v < 0.54: parts.append("-")
+                elif v < 0.74: parts.append(f"[+{other}]")
+                elif v < 0.92: parts.append(f"[-{other}]")
+                else: parts.append(other)
+            self.rules[c] = "".join(parts)
+        world = self.expand(self.symbols[0], 3)
+        self.features = self._place(world)
+        self.held = []
+
+    def expand(self, axiom, iterations):
+        out = str(axiom)
+        for _ in range(max(0, int(iterations))):
+            nxt = "".join(self.rules.get(ch, ch) for ch in out)
+            if len(nxt) > self.MAX_LEN:
+                break
+            out = nxt
+        return out
+
+    def _place(self, world):
+        feats, stack = [], []
+        a = math.tau * _residue(self.seed, "fg:a0"); r = 0.55; hd = 0.0
+        for ch in world:
+            if ch == "F":
+                a = (a + 0.16 * math.cos(hd)) % math.tau
+                r = min(0.95, max(0.18, r + 0.05 * math.sin(hd)))
+            elif ch == "+": hd += 0.62
+            elif ch == "-": hd -= 0.62
+            elif ch == "[": stack.append((a, r, hd))
+            elif ch == "]":
+                if stack: a, r, hd = stack.pop()
+            elif ch in self.rules and len(feats) < 28:
+                k = len(feats)
+                depth = 1 + int(2 * _residue(self.seed, f"fg:d:{k}"))
+                feats.append({"id": k, "sym": ch, "a": a, "r": r, "string": self.expand(ch, depth),
+                              "hue": (self.symbols.index(ch) / max(1, len(self.symbols)) + 0.07 * k) % 1.0})
+        return feats
+
+    def grammar_of(self, f):
+        return (getattr(self, "_sources", None) or [self])[int(f.get("src", 0))]
+
+    @classmethod
+    def blended(cls, own_seed, other_seed, share_own):
+        """World blend (GROOVEBOX_R23R_WORLD_BLEND_20261101): share_own of the features
+        come from this world, the rest from the other player's world (computed locally
+        from their seed). Each feature keeps its own grammar."""
+        a = cls(own_seed); b = cls(other_seed)
+        share = max(0.0, min(1.0, float(share_own)))
+        na = int(round(len(a.features) * share)); nb = int(round(len(b.features) * (1.0 - share)))
+        feats = [dict(f, src=0) for f in a.features[:na]] + [dict(f, src=1, id=100 + f["id"]) for f in b.features[:nb]]
+        a.features = feats
+        a._sources = [a, b]
+        a.share_own = share
+        return a
+
+    def nearest(self, angle, reach=0.35):
+        best, bd = None, reach
+        for f in self.features:
+            d = abs((f["a"] - angle + math.pi) % math.tau - math.pi)
+            if d < bd:
+                best, bd = f, d
+        return best
+
+    def detach(self, angle):
+        f = self.nearest(angle)
+        if f is None:
+            return None
+        gsrc = self.grammar_of(f)
+        s = f["string"]
+        i = s.rfind("[")
+        if i >= 0:
+            depth, j = 0, i
+            while j < len(s):
+                depth += 1 if s[j] == "[" else (-1 if s[j] == "]" else 0)
+                if depth == 0:
+                    break
+                j += 1
+            part = s[i:j + 1]; f["string"] = s[:i] + s[j + 1:]
+        else:
+            k = max((s.rfind(c) for c in gsrc.rules), default=-1)
+            if k < 0:
+                return None
+            part = s[k]; f["string"] = s[:k] + s[k + 1:]
+        self.held.append(part)
+        return f, part
+
+    def attach(self, angle):
+        f = self.nearest(angle)
+        if f is None or not self.held:
+            return None
+        part = self.held.pop()
+        f["string"] = (f["string"] + (part if part.startswith("[") else f"[+{part}]"))[: self.MAX_LEN]
+        return f, part
+
+    def transmute(self, angle):
+        f = self.nearest(angle)
+        if f is None:
+            return None
+        gs = self.grammar_of(f)
+        nxt = "".join(gs.rules.get(ch, ch) for ch in f["string"])
+        if len(nxt) <= self.MAX_LEN:
+            f["string"] = nxt
+        else:   # too large to grow: become the feature its own rule alludes to first
+            refs = [ch for ch in gs.rules[f["sym"]] if ch in gs.rules]
+            f["sym"] = refs[0] if refs else f["sym"]
+            f["string"] = gs.expand(f["sym"], 1)
+        return f
+
+    def glyph_lines(self, string, size):
+        """Line segments + polygon centres of a derivation (turtle), relative to (0,0)."""
+        segs, polys, stack = [], [], []
+        x = y = 0.0; hd = -math.pi / 2; step = size / max(4.0, string.count("F") ** 0.5 * 2.2)
+        for ch in string:
+            if ch == "F":
+                nx, ny = x + step * math.cos(hd), y + step * math.sin(hd)
+                segs.append((x, y, nx, ny)); x, y = nx, ny
+            elif ch == "+": hd += 0.45
+            elif ch == "-": hd -= 0.45
+            elif ch == "[": stack.append((x, y, hd, step)); step *= 0.72
+            elif ch == "]":
+                if stack: x, y, hd, step = stack.pop()
+            elif ch in self.kinds:
+                polys.append((x, y, self.kinds[ch], step * 0.9))
+        return segs, polys
+
+
+class PlanetaryWorld:
+    """Small deterministic orbital kernel used by the self-contained game."""
+    G=0.00042
+    def __init__(self,seed):
+        self.seed=_safe_int_seed(seed); self.planets=[]
+        for i in range(9):
+            a=math.tau*_residue(self.seed,f"planet:a:{i}"); orbit=260.0+i*i*115.0+900.0*_residue(self.seed,f"planet:r:{i}")
+            mass=6000.0+90000.0*_residue(self.seed,f"planet:m:{i}"); radius=18.0+70.0*_residue(self.seed,f"planet:size:{i}")
+            inc=-0.25+0.5*_residue(self.seed,f"planet:i:{i}")
+            self.planets.append({"id":f"P{i}","orbit":orbit,"angle":a,"mass":mass,"radius":radius,"inclination":inc})
+        self.t=0.0; p0=self._planet_pos(self.planets[0],0.0)
+        self.pos=_vadd(p0,(0.0,self.planets[0]["radius"]+7.0,0.0)); radial=_vnorm(_vsub(self.pos,p0))
+        tangent=_vnorm(_vcross((0.0,1.0,0.0),radial)); tangent=tangent if _vlen(tangent) != 0.0 else (1.0,0.0,0.0)
+        self.vel=_vmul(tangent,math.sqrt(self.G*self.planets[0]["mass"]/max(1.0,self.planets[0]["radius"]+7.0))*0.86)
+        self.accel=(0.0,0.0,0.0); self.gravity=(0.0,0.0,0.0); self.current_planet=0; self.landed=True
+        # Character physics (set from the character number): gravity response,
+        # thrust gain and linear drag. Defaults reproduce the original kernel.
+        self.gravity_scale=1.0; self.thrust_gain=8.0; self.drag=0.0
+        self.gravity,self.current_planet=self.acceleration_at(self.pos)
+    def _planet_pos(self,p,t):
+        ang=p["angle"]+t*math.sqrt(self.G*7000.0/max(1.0,p["orbit"]**3))
+        return (p["orbit"]*vg_cos(ang), vg_sin(ang*0.7)*p["orbit"]*p["inclination"]*0.12, p["orbit"]*vg_sin(ang))
+    def bodies_near(self,pos,radius=2200.0):
+        out=[]
+        for i,p in enumerate(self.planets):
+            pp=self._planet_pos(p,self.t); d=_vlen(_vsub(pp,pos))
+            if d<=radius: out.append((i,p,pp,d))
+        return out
+    def acceleration_at(self,pos):
+        g=(0.0,0.0,0.0); strongest=None; best=math.inf
+        for i,p,pp,_ in self.bodies_near(pos,5000.0):
+            r=_vsub(pp,pos); d=max(2.0,_vlen(r)); g=_vadd(g,_vmul(_vnorm(r),self.G*p["mass"]/(d*d)))
+            if d<best: best=d; strongest=i
+        return g,strongest
+    def step(self,dt,thrust_vector=(0.0,0.0,0.0)):
+        dt=max(0.001,min(0.1,float(dt))); self.t+=dt; self.gravity,self.current_planet=self.acceleration_at(self.pos)
+        self.accel=_vadd(_vmul(self.gravity,getattr(self,"gravity_scale",1.0)),_vmul(thrust_vector,getattr(self,"thrust_gain",8.0))); self.vel=_vadd(self.vel,_vmul(self.accel,dt))
+        if getattr(self,"drag",0.0)>0.0: self.vel=_vmul(self.vel,max(0.0,1.0-self.drag*dt))
+        self.pos=_vadd(self.pos,_vmul(self.vel,dt))
+        if self.current_planet is not None:
+            pp=self._planet_pos(self.planets[self.current_planet],self.t); d=_vlen(_vsub(self.pos,pp)); r=self.planets[self.current_planet]["radius"]
+            self.landed=d<=r+2.0
+            if self.landed and _vlen(self.vel)<2.5: self.pos=_vadd(pp,_vmul(_vnorm(_vsub(self.pos,pp)),r+1.5))
+    def local_frame(self):
+        up=_vnorm(_vmul(self.gravity,-1.0)) if _vlen(self.gravity) != 0.0 else (0.0,1.0,0.0)
+        forward=_vsub(self.vel,_vmul(up,_vdot(self.vel,up))); forward=_vnorm(forward if _vlen(forward) != 0.0 else (0.0,0.0,1.0))
+        right=_vnorm(_vcross(forward,up)); return right,up,_vnorm(_vcross(up,right))
+    def to_dict(self):
+        return {"t":round(self.t,6),"pos":[round(x,6) for x in self.pos],"vel":[round(x,6) for x in self.vel],"gravity":[round(x,6) for x in self.gravity],"accel":[round(x,6) for x in self.accel],"planet":self.current_planet,"landed":self.landed}
 
 def meum_angle(k):
     """Collision-free angle packing on the circle (OT-gated, p.78/49-50).
@@ -1700,43 +2442,6 @@ class TriggerSculptor:
         return _residue(self.seed, f"trig:{i}:{t}") < prob
 
 
-class SequenceInfluence:
-    """Unified step-control field shared by game movement, visual objects, and sound.
-
-    The written sequence is the dominant clock: each step creates a deterministic
-    control vector. Visual/object movement receives the strongest influence;
-    audio vibration receives a deliberately reduced 0.5 factor; secondary systems
-    receive progressively smaller factors. Nothing here creates random state.
-    """
-    FACTORS = {"movement": 1.0, "visual": 0.85, "vibration": 0.5, "secondary": 0.25}
-    def __init__(self, seed, pattern_lengths=(16,)):
-        self.seed = int(seed) & 0x7fffffff
-        self.pattern_lengths = tuple(max(1, int(x)) for x in (pattern_lengths or (16,)))
-        self.step = 0
-        self.phase = 0.0
-        self.motion = 0.0
-        self.vibration = 0.0
-        self.pulse = 0.0
-
-    def update(self, beat):
-        b = max(0.0, float(beat))
-        self.step = int(math.floor(b))
-        frac = b - math.floor(b)
-        plen = self.pattern_lengths[self.step % len(self.pattern_lengths)]
-        local = self.step % plen
-        self.phase = (local + frac) / float(plen)
-        r = _residue(self.seed, f"sequence:step:{self.step}:{plen}")
-        self.motion = self.FACTORS["movement"] * (0.55 + 0.45 * r)
-        self.vibration = self.FACTORS["vibration"] * (0.35 + 0.65 * r)
-        self.pulse = 0.5 + 0.5 * vg_sin(self.phase * math.tau)
-        return self.snapshot()
-
-    def snapshot(self):
-        return {"step": int(self.step), "phase": float(self.phase),
-                "motion": float(self.motion), "vibration": float(self.vibration),
-                "pulse": float(self.pulse)}
-
-
 class ScenographLite:
     """Game-side fractal: every layer is the SAME instrument-object type.
 
@@ -1767,8 +2472,8 @@ class ScenographLite:
         self.goava = bool(goava)
         self.topology = (topology or "open_world").lower()
         self.sculptor = TriggerSculptor(self.seed, self.n)
+        self.sequence_control = SequenceInfluence(self.seed, (8, 13, 21))
         self.beat = 0.0
-        self.sequence_control = SequenceInfluence(self.seed, (16,))
         self.layers = []
         base = 220.0 * 2.0 ** ((round(36.0 * _residue(self.seed, "base")) - 18) / 12.0)
         for i in range(self.n):
@@ -1776,57 +2481,37 @@ class ScenographLite:
             ax = (phase0 * MEUM_NORM + i * MEUM_INV) % 1.0
             ent = (_residue(self.seed, "identity_entropy")
                    if self.goava else _residue(self.seed, f"entropy:{i}"))
-            # Coefficients only MEUM / PHI / 1/n.
-            conson = 1.0 if self.goava else (MEUM_NORM + PHI_INV * abs(vg_cos(ax * math.tau + i * PHI)))
-            pow_ = MEUM + (1.0 / max(1, i + 1)) * 10.0 * _residue(self.seed, f"pow:{i}")
-            depth = MEUM_NORM + PHI * (1.0 - conson) + (MEUM_INV) * pow_ * _residue(self.seed, f"dscale:{i}")
-            # Continuous free parameters — MEUM/PHI only.
-            shade = MEUM_NORM + PHI_INV * (MEUM_NORM + PHI_INV * vg_sin(ax * math.tau * PHI + i))
-            life = MEUM_NORM + PHI_INV * conson * (MEUM_INV + PHI_INV * ent)
+            conson = 1.0 if self.goava else 0.35 + 0.65 * abs(vg_cos(ax * math.tau + i * PHI))
+            pow_ = 1.5 + 10.0 * _residue(self.seed, f"pow:{i}")
+            depth = 0.55 + 1.15 * (1.0 - conson) + 0.25 * pow_ * _residue(self.seed, f"dscale:{i}")
+            # Higher shade/life floors → less wash-out, more seed divergence
+            shade = 0.55 + 0.45 * (0.5 + 0.5 * vg_sin(ax * math.tau * PHI + i))
+            life = 0.55 + 0.45 * conson * (0.30 + 0.70 * ent)
             pack = _residue(self.seed, f"pack:{i}")
             ratio = residue_to_bipolar(_residue(self.seed, f"ratio:{i}"))
-            # Radius: pure continuous function of depth and pack.
-            radius = (MEUM + PHI - depth * MEUM_INV) * (MEUM_INV + MEUM_NORM * pack)
-            # Topology-aware free positions
+            # DECLAMP_2026: depth used to be hard-capped at 2.0 before feeding
+            # radius, which silently flattened every layer past that point to
+            # the same minimum size — an arbitrary clamp, not a real bound.
+            # Radius now scales continuously with the full depth range (depth
+            # is itself unbounded-but-typically-small, seed-derived) and only
+            # keeps a small positive floor so nothing renders at/below zero.
+            radius = max(0.12, (2.2 - depth * 0.28)) * (0.25 + 0.55 * pack)
+            # Topology-aware free positions (open-world scatter vs hub vs ring)
             if self.topology in ("open_world", "sandbox", "hub_spoke"):
                 yaw = meum_angle(self.seed * PHI + i * 47 + 13 * _residue(self.seed, f"yaw:{i}"))
-                dist = MEUM_INV + (MEUM + PHI_INV) * _residue(self.seed, f"dist:{i}")
+                dist = 0.25 + 1.55 * _residue(self.seed, f"dist:{i}")
             elif self.topology in ("arena_loop", "linear"):
                 yaw = meum_angle(i * 31 + self.seed)
-                dist = MEUM_NORM + PHI_INV * _residue(self.seed, f"dist:{i}")
+                dist = 0.85 + 0.35 * _residue(self.seed, f"dist:{i}")
             else:
                 yaw = meum_angle(self.seed + i * 31)
-                dist = MEUM_NORM + _residue(self.seed, f"dist:{i}")
-            # FRACTAL_VISUALIZER_2026: each layer is one sample of the fractal
-            # of all ways to visualize audio data in 1-D / 2-D / 3-D.
-            # Kind is chosen from a lattice that enumerates:
-            #   1-D : waveform, spectrum, phase-portrait, envelope, correlation
-            #   2-D : spectrogram, vectorscope, lissajous, polar, hilbert
-            #   3-D : volumetric spectrum, phase-space, spatial field, polytope
-            # The same object schema is used for every dimension; the kind
-            # selects the projection and the face topology.
-            _viz_kinds = (
-                # 1-D audio visualizers
-                "waveform_1d", "spectrum_1d", "phase_portrait_1d", "envelope_1d", "correlation_1d",
-                # 2-D audio visualizers
-                "spectrogram_2d", "vectorscope_2d", "lissajous_2d", "polar_2d", "hilbert_2d",
-                # 3-D audio visualizers
-                "volumetric_spectrum_3d", "phase_space_3d", "spatial_field_3d", "polytope_3d",
-                "fractal_shell_3d", "meum_lattice_3d",
-            )
-            kind_idx = int(_residue(self.seed, f"kind:{i}") * len(_viz_kinds)) % len(_viz_kinds)
-            viz_kind = _viz_kinds[kind_idx]
-            # Dimension tag derived from kind (for downstream placement).
-            if viz_kind.endswith("_1d"):
-                viz_dim = 1
-            elif viz_kind.endswith("_2d"):
-                viz_dim = 2
-            else:
-                viz_dim = 3
+                dist = 0.5 + 1.0 * _residue(self.seed, f"dist:{i}")
+            # FRACTAL_OBJECT_2026: identical schema for every instrument sample.
+            # child_scale = self-similar child (same object type, smaller).
             self.layers.append({
                 "fractal_object": True,
                 "slot": i,
-                "base_freq": base if self.goava else base * (1.0 + MEUM * abs(ratio)),
+                "base_freq": base if self.goava else base * (1.0 + 1.1 * abs(ratio)),
                 "ratio": ratio,
                 "entropy": ent,
                 "conson": conson,
@@ -1835,27 +2520,21 @@ class ScenographLite:
                 "life": life,
                 "radius": radius,
                 "yaw": yaw,
-                "pitch": residue_to_bipolar(_residue(self.seed, f"pitch:{i}")) * MEUM_NORM,
+                "pitch": residue_to_bipolar(_residue(self.seed, f"pitch:{i}")) * 0.55,
                 "dist": dist,
-                "hue": (_residue(self.seed, f"hue:{i}") * MEUM_NORM + _residue(self.seed, "hue_global") * PHI_INV) % 1.0,
+                "hue": (_residue(self.seed, f"hue:{i}") * 0.82 + _residue(self.seed, "hue_global") * 0.18) % 1.0,
                 "phase0": phase0 * math.tau,
-                "child_scale": PHI_INV + MEUM_INV * ent,
+                "child_scale": 0.45 + 0.15 * ent,
                 "on": True,
-                "kind": viz_kind,
-                "viz_dim": viz_dim,
-                # Dense, deterministic face topology scaled by dimension.
-                "face_count": (1 + viz_dim) + int((MEUM + PHI) * _residue(self.seed, f"face_n:{i}")),
-                "face_phase": _residue(self.seed, f"face_phase:{i}") * math.tau,
-                "face_twist": residue_to_bipolar(_residue(self.seed, f"face_twist:{i}")),
-                # Algorithm-span coordinates coupled to the written step lattice.
-                "pattern_length": 16,
-                "z_step": int(i * 7 + math.floor((1.0 / MEUM_INV) * _residue(self.seed, f"zstep:{i}"))),
+                "kind": ("panel", "filament", "polytope", "sigil_sprite",
+                         "ridge", "orb", "spoke", "glyph")[
+                    int(_residue(self.seed, f"kind:{i}") * 8) % 8
+                ],
             })
     def tick(self, dt, audio_rms=0.2):
         self.beat += dt * (BPM / 60.0)
-        self.sequence_control.update(self.beat)
-        seqc = self.sequence_control
-        step = int(seqc.step)
+        step = int(self.beat)
+        _seq = self.sequence_control.update(self.beat)
         # Cross-correlation bias from the unified audio/activity/visual field
         # (set by Game._refresh_activities).  Singular scenarios become visible
         # as spin rate, hue drift, and grid density — the same numbers the ear
@@ -1867,20 +2546,19 @@ class ScenographLite:
         # Host composition engines (Randomizer / Phase-lock / GOAVA) control
         # scenograph motion the same way they control the mix.
         em = getattr(self, "_engine_mask", None) or {}
-        # Continuous playlist attenuation weights (default 1 when mask is on)
-        att = getattr(self, "_engine_attenuation", None) or {}
-        a_rnd = float(att.get("randomizer", 1.0 if em.get("randomizer") else 0.0) or 0.0)
-        a_pl = float(att.get("phase_lock", 1.0 if em.get("phase_lock") else 0.0) or 0.0)
-        a_go = float(att.get("goava", 1.0 if em.get("goava") else 0.0) or 0.0)
-        if a_rnd:
-            x_spin *= (1.0 + 0.35 * a_rnd)
-            x_energy = x_energy + 0.12 * a_rnd
-        if a_pl:
-            x_grid = x_grid + 0.45 * a_pl
-            x_spin *= (1.0 - 0.15 * a_pl) if a_pl < 1.0 else 0.85
-        if a_go:
-            x_hue = (x_hue + 28.0 * a_go) % 360.0
-            x_spin *= (1.0 + 0.12 * a_go)
+        if em.get("randomizer"):
+            x_spin *= 1.35
+            x_energy = min(1.0, x_energy + 0.12)
+        if em.get("phase_lock"):
+            # DECLAMP_2026: grid density used to hard-ceiling at 1.5,
+            # which flattened Phase-Lock's visual response once density
+            # was already close to that ceiling. No cap now beyond the
+            # natural floor of 0.0 further down the pipeline.
+            x_grid = x_grid + 0.45
+            x_spin *= 0.85
+        if em.get("goava"):
+            x_hue = (x_hue + 28.0) % 360.0
+            x_spin *= 1.12
         # Book fractal set (p.26): same expression under OT; arithmetic nature
         # flips with the host OT toggle.  Playlist/algo hash tilts which set.
         try:
@@ -1906,9 +2584,8 @@ class ScenographLite:
                 flags=em_flags, fractal_set=set_name)
             infl = (n_done / 12.0) * (0.4 if escaped else 1.0)
             infl *= (0.6 + 0.4 * float(mode0.get("book_set", 0.2)))
-            # FREE_2026: fractal influence is continuous; no artificial bipolar clamp.
-            x_spin *= (1.0 + 0.08 * (yv * 0.01) * infl)
-            x_hue = (x_hue + 12.0 * (yv * 0.02) * infl) % 360.0
+            x_spin *= (1.0 + 0.08 * max(-1.0, min(1.0, yv * 0.01)) * infl)
+            x_hue = (x_hue + 12.0 * max(-1.0, min(1.0, yv * 0.02)) * infl) % 360.0
             if mode0.get("near_phase_point"):
                 x_grid = x_grid + 0.15 * float(mode0.get("snap", 0))
             # Per-layer mode tags so viewport/debug can show blend state
@@ -1938,18 +2615,16 @@ class ScenographLite:
             if L["on"]:
                 on_count += 1
                 spin = (0.25 + 0.65 * MEUM * (i + 1) / max(1, self.n)) * (0.6 + 0.8 * x_spin)
-                step_phase = seqc.phase * math.tau + i * MEUM
-                step_drive = 0.55 + 0.90 * seqc.motion * (0.35 + 0.65 * seqc.pulse)
-                L["yaw"] = (L["yaw"] + dt * spin * step_drive * (0.6 + 0.9 * audio_rms + 0.35 * x_energy)) % math.tau
-                L["_sequence_step"] = int(seqc.step)
-                L["_sequence_motion"] = float(seqc.motion)
-            L["pitch"] = MEUM_NORM * vg_sin(step_phase + self.beat * MEUM * PHI_INV + x_grid * PHI_INV)
-            # Life is an unrestricted continuous pulse (MEUM/PHI only).
-            L["life"] = float(L.get("life", MEUM_NORM)) + (MEUM_INV / max(1, i + 1)) * vg_sin(self.beat * PHI + i)
-            # Hue tracks the cross-correlation field.
-            base_h = float(L.get("hue", MEUM_NORM))
-            L["hue"] = (base_h * MEUM_NORM + (x_hue / 360.0) * PHI_INV + (MEUM_INV / max(1, self.n)) * i) % 1.0
-            L["radius"] = float(L.get("radius", 1.0)) * (MEUM_NORM + PHI_INV * x_grid) * (MEUM_NORM + MEUM_INV * seqc.motion * seqc.pulse)
+                spin *= (0.55 + 0.90 * float(_seq["motion"]))
+                L["yaw"] = (L["yaw"] + dt * spin * (0.6 + 0.9 * audio_rms + 0.35 * x_energy)) % math.tau
+            L["pitch"] = 0.55 * vg_sin(self.beat * MEUM + i * PHI + x_grid * 0.4)
+            # Subtle life pulse so open-world layers feel alive
+            L["life"] = max(0.45, min(1.0, L.get("life", 0.7) + 0.04 * vg_sin(self.beat * PHI + i)))
+            # Hue tracks the cross-correlation field so a scoring arena, arcade
+            # scatter, or study lattice is chromatically distinct.
+            base_h = float(L.get("hue", 0.5))
+            L["hue"] = (base_h * 0.55 + (x_hue / 360.0) * 0.45 + 0.03 * i / max(1, self.n)) % 1.0
+            L["radius"] = float(L.get("radius", 1.0)) * (0.85 + 0.30 * x_grid)
         self._on_count = on_count
         return self.layers
 
@@ -1961,7 +2636,7 @@ class MusicBed:
     Output is intentionally loud (soft-clipped) so the game bed is audible
     without external gain.
     """
-    def __init__(self, seed, bpm=BPM, bars=SEQ, algo_fp="0", dj_goava=False, dj_random=False, mix=0.35, master_volume=1.0):
+    def __init__(self, seed, bpm=BPM, bars=SEQ, algo_fp="0", dj_goava=False, dj_random=False, mix=0.35, master_volume=1.0, goava_activation=None):
         self.seed = int(seed) & 0x7FFFFFFF
         self.bpm = bpm
         self.bars = bars
@@ -1969,10 +2644,26 @@ class MusicBed:
         self.dj = 0.0
         self.dj_goava = bool(dj_goava)
         self.dj_random = bool(dj_random)
+        # GOAVA is a continuous coupling field, not merely an on/off accent.
+        # The canonical host may provide partial activation; older packages fall
+        # back to the legacy boolean without changing their saved identity.
+        try:
+            _ga = float(goava_activation if goava_activation is not None else COMPOSITION_META.get("goava_activation", 1.0 if self.dj_goava else 0.0))
+        except Exception:
+            _ga = 1.0 if self.dj_goava else 0.0
+        self.goava_activation = max(0.0, min(1.0, _ga))
+        if not self.dj_goava:
+            self.goava_activation = 0.0
+        self.last_cross_media = {"goava_activation": self.goava_activation,
+                                 "mutual_coupling": 0.0, "composition_coupling": 0.0,
+                                 "energy": 0.0, "phase": 0.0}
         self.mix = float(mix)
         self.master_volume = float(master_volume)
         self._dj_residue = _residue(self.seed, "dj_phase")
         self._algo_spin = (_mix(_safe_int_seed(seed), algo_fp or "0") % 10007) / 10007.0
+        self.sequence_control = SequenceInfluence(self.seed, (8, 13, 21))
+        self.sequence_vibration = 0.0
+        self._sequence_time = 0.0
         # Canonical voice params (mirrors main-app meum voice lattice)
         self._phase0 = _residue(self.seed, "music_phase0") * math.tau
         self._entropy = _residue(self.seed, "music_entropy")
@@ -1981,33 +2672,62 @@ class MusicBed:
             1.0 + k * (0.45 + 0.55 * _residue(self.seed, f"pratio:{k}"))
             for k in range(self._n_partials)
         ]
-        self.sequence_control = SequenceInfluence(self.seed, (max(1, int(bars)),))
         self._amps = [
             (0.62 ** k) * (0.55 + 0.45 * (1.0 - self._entropy))
             for k in range(self._n_partials)
         ]
     def step(self, dt):
         beat = self.bpm / 60.0
+        self._sequence_time += max(0.0, float(dt)) * beat
+        _seq = self.sequence_control.update(self._sequence_time)
+        self.sequence_vibration = float(_seq["vibration"])
         self.phase = (self.phase + dt * beat * math.tau) % math.tau
-        seqc = self.sequence_control.update(self.phase / math.tau)
-        self.sequence_step = int(seqc["step"])
-        self.sequence_vibration = float(seqc["vibration"])
         self.dj = 0.5 + 0.5 * vg_sin(self.phase * MEUM + self._dj_residue * 0.01)
         if self.dj_goava:
             self.dj = 0.5 * self.dj + 0.5 * (0.5 + 0.5 * vg_sin(self.phase * MEUM_INV))
         if self.dj_random:
             self.dj = (self.dj + 0.15 * vg_sin(self.phase * PHI + self._algo_spin)) % 1.0
+        try:
+            _gt = self.phase / math.tau
+            _seed_drive = float(seed_script_channels(COMPOSITION_META.get("seed_script", ""), _gt)["scalar"])
+            _gs = composition_script_channels(_gt, 0)
+            _seed_drive += 0.5 * float(_gs.get("scalar", _gs.get("wave", _gs.get("drive", 0.0))) or 0.0)
+        except Exception:
+            _seed_drive = 0.0
         g = self.mix * vg_sin(self.phase * (1.0 + self._algo_spin) * MEUM)
-        # Harmonic lattice: phase0-offset fundamental + entropy-scaled partials
+        # Harmonic lattice: phase0-offset fundamental + entropy-scaled partials.
+        # GOAVA all-to-all cross-modulation: every partial's instantaneous phase
+        # perturbs every other partial (symmetric pairwise sine coupling). The
+        # bounded mean keeps the interaction independent of partial count and
+        # avoids gain growth; activation scales smoothly from zero to full.
         ph = self.phase + self._phase0
+        osc_phases = [ph * ratio for ratio in self._ratios]
+        activation = self.goava_activation
+        coupling = 0.18 * activation
+        composition_drive = max(-1.0, min(1.0,
+            0.60 * (2.0 * self.dj - 1.0) + 0.40 * self.sequence_vibration))
+        offsets = [0.0] * len(osc_phases)
+        if coupling > 0.0 and len(osc_phases) > 1:
+            denom = float(len(osc_phases) - 1)
+            for i, phase_i in enumerate(osc_phases):
+                mutual = sum(vg_sin(phase_j - phase_i) for j, phase_j in enumerate(osc_phases) if j != i) / denom
+                # Composition signal cross-modulates the GOAVA field; GOAVA's
+                # own pairwise field then cross-modulates each sine in return.
+                offsets[i] = coupling * (mutual + 0.35 * composition_drive * vg_sin(phase_i - self._phase0))
         sample = 0.0
-        for k in range(self._n_partials):
-            sample += self._amps[k] * vg_sin(ph * self._ratios[k])
-        # Sequence steps are dominant in movement/visuals, but sound receives
-        # only the 0.5 vibration factor so it follows rather than overwhelms.
-        vib = float(getattr(self, "sequence_vibration", 0.5))
-        sample *= (0.65 + 0.55 * self.dj) * (0.78 + 0.44 * vib)
-        sample += 0.22 * g * (0.65 + 0.70 * vib)
+        for k, phase_k in enumerate(osc_phases):
+            sample += self._amps[k] * vg_sin(phase_k + offsets[k])
+        self.last_cross_media = {
+            "goava_activation": activation,
+            "mutual_coupling": coupling,
+            "composition_coupling": coupling * 0.35 * composition_drive,
+            "energy": abs(sample),
+            "phase": self.phase / math.tau,
+            "partial_count": len(osc_phases),
+        }
+        sample *= (0.65 + 0.55 * self.dj + 0.20 * self.sequence_vibration)
+        sample += 0.22 * g
+        sample *= (1.0 + 0.16 * _seed_drive)
         # MASTER BUS (host-matching doctrine): a plain MASTER VOLUME multiplier
         # followed by a HARD CLIP to [-1, +1]. No tanh soft-clip / soft
         # normalizer anywhere — the user-controlled master volume is the
@@ -2086,14 +2806,9 @@ class InstrumentAssetBridge:
         self.primitives = (self.id.get("asset_manifest") or {}).get("primitives") or ["panel", "filament", "orb"]
 
     def color_for_layer(self, layer_hue, shade=0.7):
-        """Blend instrument material hue with per-layer hue → display RGB hint.
-        FREE_2026: saturation / value are unrestricted continuous values;
-        QColor / HSV conversion will absorb out-of-range numbers naturally.
-        """
+        """Blend instrument material hue with per-layer hue → display RGB hint."""
         h = (0.55 * self.hue + 0.45 * float(layer_hue)) % 1.0
-        s = self.sat * (0.7 + 0.3 * float(shade))
-        v = 0.45 + 0.55 * float(shade) + 0.2 * self.emissive
-        return h, s, v
+        return h, max(0.3, min(1.0, self.sat * (0.7 + 0.3 * shade))), max(0.35, min(1.0, 0.45 + 0.55 * shade + 0.2 * self.emissive))
 
     def primitive_for(self, i):
         return self.primitives[i % len(self.primitives)]
@@ -2369,184 +3084,6 @@ _NPC_ROLES = (
 )
 
 
-class CharacterDecorationSystem:
-    """Experience-aware avatar decoration with a population-average prior."""
-    FEATURES=("crest","mantle","trail","badge","aura","markings","silhouette","accent")
-    def __init__(self, seed):
-        self.seed=int(seed)&0x7FFFFFFF
-        self.design={k:_residue(self.seed, f"character/design:{k}") for k in self.FEATURES}
-        self.designed=True; self.observed=[]
-        self.global_prior=0.50 + 0.22*(_residue(self.seed,"character/global_average")-0.5)
-        self.external_population_average=None
-        self.experience=0.0; self.freedom=1.0; self.decoration_level=0.0
-    def record_design(self, values=None, source="local"):
-        vals=values if isinstance(values,dict) else self.design
-        score=sum(float(vals.get(k,0.5)) for k in self.FEATURES)/len(self.FEATURES)
-        self.observed.append((str(source),max(0.0,min(1.0,score))))
-        self.observed=self.observed[-64:]
-        return score
-    def update(self, game):
-        completed=sum(1 for q in getattr(game.quests,"quests",[]) if q.get("done"))
-        events=len(getattr(getattr(game,"world_events",None),"history",[]) or [])
-        self.experience=max(0.0,min(1.0,
-            .20*min(1.0,max(0.0,float(getattr(game,"level",1)-1))/12.0)+
-            .18*min(1.0,max(0.0,float(getattr(game,"score",0.0)))/80.0)+
-            .18*min(1.0,completed/8.0)+.14*min(1.0,max(0.0,float(getattr(game,"combo",0)))/12.0)+
-            .15*min(1.0,events/18.0)+.15*min(1.0,len(getattr(game,"tags",set()))/12.0)))
-        self.freedom=max(.55,1.0-.38*self.experience)
-        self.decoration_level=min(1.0,.10+.90*self.experience)
-        return self.snapshot()
-    def population_average(self):
-        vals=[v for _,v in self.observed]
-        local=max(0.0,min(1.0,(self.global_prior+(sum(vals)/len(vals) if vals else self.global_prior))/2.0))
-        if self.external_population_average is not None:
-            return max(0.0,min(1.0,0.35*local+0.65*float(self.external_population_average)))
-        return local
-    def visual(self, game, variant=0):
-        self.update(game); avg=self.population_average(); blend=.10+.30*self.experience; out={}
-        for k in self.FEATURES:
-            personal=float(self.design.get(k,.5)); pop=(avg+_residue(self.seed,f"character/pop:{k}")*.35)/1.35
-            out[k]=max(0.0,min(1.0,personal*(1.0-blend)+pop*blend))
-        out.update(density=self.decoration_level,freedom=self.freedom,population_average=avg,experience=self.experience,variant=int(variant)%7)
-        return out
-    def cycle_design(self, axis, amount=.12):
-        if axis not in self.design: axis=self.FEATURES[0]
-        self.design[axis]=(float(self.design.get(axis,.5))+float(amount))%1.0
-        self.record_design(source="local"); return self.design[axis]
-    def snapshot(self):
-        return {"design":dict(self.design),"experience":self.experience,"freedom":self.freedom,
-                "decoration_level":self.decoration_level,"population_average":self.population_average(),"designed":self.designed}
-
-class ObjectScaleRule:
-    """Player-anchored size rule: most assets are near player scale; contrast assets use 0.25x or 1.75x."""
-    CONTRAST_KINDS={"tree","rock","building","tower","crystal","beacon","portal","monolith","meteor_core","rift_seed","ancient_relay","hunt_totem","sky_shard"}
-    @staticmethod
-    def factor(seed, kind, key=""):
-        k=str(kind or "orb").lower()
-        if k not in ObjectScaleRule.CONTRAST_KINDS: return 1.0
-        return .25 if _residue(seed,f"size:{k}:{key}") < .5 else 1.75
-
-class HomeOwnershipSystem:
-    """Deterministic nearby home interface and persistent leisure anchor."""
-    def __init__(self, seed):
-        self.seed = int(seed) & 0x7FFFFFFF
-        near = _residue(self.seed, "housing/nearby") < 0.78
-        radius = (5.0 + 5.0 * _residue(self.seed, "housing/radius")) if near else (14.0 + 16.0 * _residue(self.seed, "housing/radius_far"))
-        angle = math.tau * _residue(self.seed, "housing/angle")
-        self.x, self.z = radius * math.cos(angle), radius * math.sin(angle)
-        self.interaction_radius = 4.5
-        self.ui_radius = 8.0
-        self.owned = False
-        self.visits = 0
-        self.leisure_score = 1.0
-    def distance(self, game):
-        return math.hypot(self.x-float(getattr(game,"player_x",0.0)), self.z-float(getattr(game,"player_z",0.0)))
-    def nearby(self, game): return self.distance(game) <= self.interaction_radius
-    def ui_nearby(self, game): return self.distance(game) <= self.ui_radius
-    def journal_priority(self, game):
-        return min(1.0, 0.72 + 0.28 * max(0.0, 1.0-self.distance(game)/24.0))
-    def interact(self, game):
-        """Claim or leisure-use the house. Never blocks the game loop."""
-        try:
-            d = self.distance(game)
-        except Exception:
-            d = 999.0
-        if d > self.interaction_radius:
-            return f"HOME UI is {d:.1f}m away — move closer to claim/use it."
-        self.visits = int(getattr(self, "visits", 0) or 0) + 1
-        if not self.owned:
-            self.owned = True
-            self.leisure_score = float(getattr(self, "leisure_score", 1.0) or 1.0) + 0.15
-            try:
-                tags = getattr(game, "tags", None)
-                if isinstance(tags, set):
-                    tags.add("homeowner")
-                elif isinstance(tags, list):
-                    if "homeowner" not in tags:
-                        tags.append("homeowner")
-            except Exception:
-                pass
-            try:
-                game.score = float(getattr(game, "score", 0.0) or 0.0) + 8.0 * float(getattr(game, "difficulty_mult", 1.0) or 1.0)
-            except Exception:
-                pass
-            try:
-                we = getattr(game, "world_events", None)
-                if we is not None and hasattr(we, "player_action"):
-                    we.player_action(game, "home_claim")
-            except Exception:
-                pass
-            try:
-                game.push_status("[HOME] House owned — persistent leisure destination added to your journal.")
-            except Exception:
-                pass
-            return "HOUSE OWNED — home added to the top of your leisure journal."
-        self.leisure_score = float(getattr(self, "leisure_score", 1.0) or 1.0) + 0.03
-        try:
-            we = getattr(game, "world_events", None)
-            if we is not None and hasattr(we, "player_action"):
-                we.player_action(game, "home_leisure")
-        except Exception:
-            pass
-        try:
-            game.push_status("[HOME] Leisure session recorded.")
-        except Exception:
-            pass
-        return "HOME LEISURE — your house remains a persistent world destination."
-    def snapshot(self, game=None):
-        d=self.distance(game) if game is not None else None
-        return {"x":round(self.x,4),"z":round(self.z,4),"owned":self.owned,"visits":self.visits,"leisure_score":round(self.leisure_score,4),"distance":round(d,3) if d is not None else None,"journal_priority":round(self.journal_priority(game),4) if game is not None else 0.72}
-
-
-def _numeric_sound_signature(seed, namespace, values=()):
-    """Map an item's numeric identity directly to a deterministic playable sound.
-
-    No audio samples are required: the same seed + numeric values always produce
-    the same frequency, duration, envelope and harmonic count. This makes items,
-    spells and actions easy to display and audibly recognizable.
-    """
-    seed = _safe_int_seed(seed)
-    vals = [float(v) for v in (values or ())]
-    key = str(namespace) + ":" + ":".join(f"{v:.6f}" for v in vals)
-    r1 = _residue(seed, "sound:f:" + key)
-    r2 = _residue(seed, "sound:d:" + key)
-    r3 = _residue(seed, "sound:t:" + key)
-    r4 = _residue(seed, "sound:h:" + key)
-    freq = 110.0 * (2.0 ** (4.0 * r1))
-    duration = 0.055 + 0.20 * r2
-    tone = "sine" if r3 < .34 else ("triangle" if r3 < .68 else "pulse")
-    harmonics = 1 + int(5 * r4)
-    return {"freq": round(freq, 3), "duration": round(duration, 4), "tone": tone, "harmonics": harmonics}
-
-
-def _display_numeric_audio(seed, namespace, values=()):
-    sig = _numeric_sound_signature(seed, namespace, values)
-    return f"SOUND {sig['freq']:.0f}Hz · {sig['duration']*1000:.0f}ms · {sig['tone']} · H{sig['harmonics']}"
-
-
-class ActionCatalog:
-    """Small deterministic catalog for actions/spells/events with numeric/audio identity."""
-    def __init__(self, seed):
-        self.seed = int(seed) & 0x7FFFFFFF
-        self.actions = []
-        names = ("interact", "harvest", "survey", "quest", "inspect", "pulse", "meteor", "rift", "aurora", "wake", "hunt")
-        for i, name in enumerate(names):
-            magnitude = 0.25 + 1.75 * _residue(self.seed, f"action:mag:{i}")
-            cost = int(1 + 8 * _residue(self.seed, f"action:cost:{i}"))
-            cooldown = 0.25 + 5.0 * _residue(self.seed, f"action:cool:{i}")
-            sig = _numeric_sound_signature(self.seed, "action:" + name, (magnitude, cost, cooldown))
-            self.actions.append({"id": name, "name": name.upper(), "magnitude": magnitude, "cost": cost, "cooldown": cooldown, "sound": sig})
-
-    def by_id(self, ident):
-        return next((a for a in self.actions if a["id"] == ident), None)
-
-    def describe(self, ident):
-        a = self.by_id(ident)
-        if not a: return str(ident)
-        return (f"{a['name']} · MAG {a['magnitude']:.2f} · COST {a['cost']} · CD {a['cooldown']:.2f}s · "
-                f"SOUND {a['sound']['freq']:.0f}Hz/{a['sound']['duration']*1000:.0f}ms/{a['sound']['tone']}")
-
-
 class ItemCatalog:
     """Deterministic item definitions + player inventory."""
     def __init__(self, seed, count=None):
@@ -2560,17 +3097,13 @@ class ItemCatalog:
             tag = _ITEM_TAGS[int(_residue(self.seed, f"itag:{i}") * len(_ITEM_TAGS)) % len(_ITEM_TAGS)]
             value = 1 + int(40 * _residue(self.seed, f"ival:{i}") + 10 * MEUM * _residue(self.seed, f"ival2:{i}"))
             power = 0.2 + 1.5 * _residue(self.seed, f"ipow:{i}")
-            tier = 0 if i < max(1, int(self.count * 0.55)) else (1 if i < max(2, int(self.count * 0.82)) else 2)
             self.defs.append({
                 "id": f"item_{i}",
                 "name": f"{name}-{i+1}",
                 "tag": tag,
-                "tier": tier,
-                "natural": tier == 0,
                 "value": value,
                 "power": power,
                 "stack": 1 + int(4 * _residue(self.seed, f"istack:{i}")),
-                "sound": _numeric_sound_signature(self.seed, f"item:{i}", (value, power, tier)),
             })
         self.inventory = {}
         self.equipped = None
@@ -2603,37 +3136,12 @@ class ItemCatalog:
                 return float(d["power"])
         return 0.0
 
-    def grant_starter_pack(self):
-        """Give the player every low-level/natural supply at spawn."""
-        granted=[]
-        for i,d in enumerate(self.defs):
-            if int(d.get("tier",0)) != 0: continue
-            qty=1+int(_residue(self.seed,f"starter:qty:{i}")*2.0)
-            if self.grant(i,qty): granted.append((d["id"],qty))
-        return granted
-    def refine_low_level(self):
-        """Consume several natural/low-tier items for one higher-tier item."""
-        lows=[d for d in self.defs if int(d.get("tier",0))==0 and self.inventory.get(d["id"],0)>0]
-        mids=[d for d in self.defs if int(d.get("tier",0))==1 and self.inventory.get(d["id"],0)>0]
-        targets=[d for d in self.defs if int(d.get("tier",0))==2]
-        if not targets: return None,"no high-level item exists in this seed"
-        need=3+int(_residue(self.seed,"craft/refine_need")*2.0)
-        if sum(self.inventory.get(d["id"],0) for d in lows+mids)<need: return None,f"need {need} low-level supplies"
-        remaining=need; consumed=[]
-        for d in lows+mids:
-            if remaining<=0: break
-            take=min(remaining,int(self.inventory.get(d["id"],0)))
-            if take: self.inventory[d["id"]]-=take; consumed.append((d["id"],take)); remaining-=take
-        target=targets[int(_residue(self.seed,"craft/refine_target")*len(targets))%len(targets)]
-        self.inventory[target["id"]]=min(target["stack"],self.inventory.get(target["id"],0)+1)
-        return target,consumed
-
     def describe(self, iid):
-        d = next((x for x in self.defs if x["id"] == iid), None)
-        if not d: return str(iid)
-        sig = d.get("sound") or _numeric_sound_signature(self.seed, "item:" + str(iid), (d.get("value",0), d.get("power",0), d.get("tier",0)))
-        return (f"{d['name']} · T{d['tier']} · VALUE {d['value']} · POWER {d['power']:.2f} · "
-                f"{_display_numeric_audio(self.seed, 'item:' + str(iid), (d.get('value',0), d.get('power',0), d.get('tier',0)))}")
+        d = next((x for x in self.defs if x.get("id") == str(iid)), None)
+        if not d:
+            return "UNKNOWN ITEM"
+        snd = d.get("sound") or {}
+        return f"{d.get('name','ITEM')} [{d.get('tag','')}] SOUND {float(snd.get('freq',0.0)):.2f} Hz"
 
     def to_dict(self):
         return {"inventory": dict(self.inventory), "equipped": self.equipped}
@@ -2830,34 +3338,6 @@ class NPCRoster:
             "tags": list(npc["tags"]),
             "line": f"{npc['name']} [{npc['role']}] tags={','.join(npc['tags'][:3])}",
         }
-
-
-class NPCActivitySystem:
-    """Deterministic living-NPC schedules for an MMO-like world."""
-    ACTIVITIES=(('work','WORK',.22),('trade','TRADE',.15),('craft','CRAFT',.14),('train','TRAIN',.12),('socialize','SOCIALIZE',.12),('travel','TRAVEL',.10),('patrol','PATROL',.08),('rest','REST',.07))
-    def __init__(self,seed,roster):
-        self.seed=int(seed)&0x7fffffff; self.roster=roster; self.day_length=240.0; self.history=[]
-        for i,n in enumerate(roster.npcs):
-            n['activity']='rest'; n['activity_label']='REST'; n['activity_target']='home'; n['activity_progress']=0.0
-            n['activity_seed']=_residue(self.seed,f'npcactivity:{i}')
-    def _choose(self,n,slot):
-        x=_residue(self.seed,f"npcact:{n.get('id')}:{slot}")*sum(w for _,_,w in self.ACTIVITIES)
-        for key,label,w in self.ACTIVITIES:
-            x-=w
-            if x<=0: return key,label
-        return self.ACTIVITIES[-1][0],self.ACTIVITIES[-1][1]
-    def tick(self,game,dt):
-        t=float(getattr(game,'t',0.0)); phase=(t%self.day_length)/self.day_length; slot=int(t//18.0)
-        for i,n in enumerate(self.roster.npcs):
-            key,label=self._choose(n,slot); role=str(n.get('role',''))
-            if role in ('merchant','trader') and .22<phase<.70: key,label='trade','TRADE'
-            elif role in ('blacksmith','artisan') and .28<phase<.78: key,label='craft','CRAFT'
-            elif role in ('guard','ranger') and (phase<.22 or phase>.70): key,label='patrol','PATROL'
-            n['activity']=key; n['activity_label']=label; n['activity_progress']=(t%18.0)/18.0
-            n['activity_target']={'trade':'market','craft':'workshop','train':'training yard','patrol':'patrol route','socialize':'town square','travel':'road','work':'worksite','rest':'home'}[key]
-        if self.roster.npcs and int(t*2.0)%18==0:
-            n=self.roster.npcs[int(t*2.0/18)%len(self.roster.npcs)]
-            self.history.append({'t':round(t,2),'npc':n['name'],'activity':n['activity'],'target':n['activity_target']}); self.history=self.history[-96:]
 
 
 class PveEncounter:
@@ -3084,337 +3564,60 @@ class NetTransport:
         self.status = "offline"
 
 
+def _numeric_sound_signature(seed, label, values=()):
+    vals=tuple(float(v) for v in (values or ()))
+    fold=sum((i+1)*abs(v) for i,v in enumerate(vals))
+    r=_residue(_safe_int_seed(seed),f"sound:{label}:{fold:.9f}")
+    return {
+        "freq": 96.0 + 1904.0*r,
+        "duration": 0.045 + 0.405*_residue(_safe_int_seed(seed),f"sound_d:{label}:{fold:.9f}"),
+        "harmonics": 1 + int(7*_residue(_safe_int_seed(seed),f"sound_h:{label}:{fold:.9f}")),
+    }
 
-class CriticalMeasureSystem:
-    """Hierarchical player-state ledger with generative audiovisual feedback.
+class ActionCatalog:
+    def __init__(self,seed):
+        self.seed=_safe_int_seed(seed)
+        ids=("meteor","dash","scan","pulse","craft","heal","shield","portal","harvest","survey","escort","attune")
+        self.actions=[]
+        for i,aid in enumerate(ids):
+            magnitude=0.2+1.8*_residue(self.seed,f"action_mag:{aid}")
+            cost=1.0+9.0*_residue(self.seed,f"action_cost:{aid}")
+            cooldown=0.05+2.95*_residue(self.seed,f"action_cd:{aid}")
+            self.actions.append({"id":aid,"magnitude":magnitude,"cost":cost,"cooldown":cooldown,
+                                 "sound":_numeric_sound_signature(self.seed,aid,(magnitude,cost,cooldown))})
+    def by_id(self,aid):
+        return next((a for a in self.actions if a["id"]==str(aid)),None)
 
-    Rank 1 is survival/progression, rank 2 is possessions/interactability,
-    rank 3 is luck/charm, and later ranks become increasingly expressive rather
-    than mandatory.  Values are bounded, deterministic, and can feed emergent
-    events without becoming hard gates.
-    """
-    DEFINITIONS = (
-        (1, "survival", "death/life/score/level"),
-        (2, "possessions", "inventory/value/interactability"),
-        (3, "fortune", "luck/charm"),
-        (4, "relations", "reputation/trust"),
-        (5, "resonance", "combo/music affinity"),
-        (6, "curiosity", "survey/discovery"),
-        (7, "influence", "world/player consequence"),
-        (8, "memory", "history/echo"),
-        (9, "strangeness", "entropy/novelty"),
-    )
-    def __init__(self, seed):
-        self.seed=int(seed)&0x7fffffff
-        self.values={name:0.0 for _,name,_ in self.DEFINITIONS}
-        self.details={}
-        self.history=[]
-        self.events=[]
-        self.asset_births=0
-        self._last_buckets={}
-        self._last_t=-1.0
-        self.deaths=0
-        self.lives=3
-        self.score=0.0
-        self.level=1
-        self.luck=0.5
-        self.charm=0.5
-
-    def _finite(self, x, default=0.0):
-        try:
-            x=float(x)
-            return x if math.isfinite(x) else default
-        except Exception:
-            return default
-
-    def _clamp(self, x):
-        return max(0.0,min(1.0,self._finite(x)))
-
-    def rarity(self, name, game=None):
-        """Deterministic rarity field; >.5 means live-generated asset."""
-        t=float(getattr(game,'t',0.0)) if game is not None else 0.0
-        bucket=int(t//3.0)
-        return _residue(self.seed, f"critical:rarity:{name}:{bucket}")
-
-    def _emit(self, game, name, value, rarity, reason):
-        bucket=int(max(0.0,min(1.0,value))*16.0)
-        key=f"{name}:{bucket}"
-        if self._last_buckets.get(name)==bucket:
-            return
-        self._last_buckets[name]=bucket
-        live=rarity>0.5
-        ev={"name":name,"value":round(value,4),"rarity":round(rarity,4),
-            "live_asset":live,"reason":reason,"t":round(float(getattr(game,'t',0.0)),3)}
-        self.events.append(ev); self.history.append(ev)
-        self.events=self.events[-24:]; self.history=self.history[-96:]
-        if live: self.asset_births+=1
-        try:
-            label=f"critical {name} {int(value*100)}%" + (" · LIVE" if live else "")
-            game.push_status(f"[CRITICAL] {label} — {reason}")
-            strength=0.08 + 0.20*value + (0.12 if live else 0.0)
-            game.sfx.trigger(f"critical:{name}:{bucket}", strength)
-        except Exception:
-            pass
-
-    def tick(self, game, dt, rms=0.0):
-        hp=self._clamp(float(getattr(game,'hp',100.0))/100.0)
-        score=max(0.0,self._finite(getattr(game,'score',0.0)))
-        level=max(1,int(getattr(game,'level',1)))
-        combo=max(0,int(getattr(game,'combo',0)))
-        inv=getattr(getattr(game,'items',None),'inventory',{}) or {}
-        inv_count=sum(max(0,int(v)) for v in inv.values())
-        try: inv_power=float(getattr(game.items,'power_bonus',lambda:0.0)())
-        except Exception: inv_power=0.0
-        coins=max(0,int(getattr(getattr(game,'purse',None),'coins',0)))
-        points=max(0,int(getattr(getattr(game,'purse',None),'points',0)))
-        interact=sum(1 for x in (getattr(game,'npcs',None).npcs if getattr(game,'npcs',None) else []) if x is not None)
-        interact += len(getattr(game,'world_events',None).rare_objects if getattr(game,'world_events',None) else [])
-        luck=self._clamp(0.50 + 0.14*math.sin(self.seed*MEUM + float(getattr(game,'t',0))*0.11) + 0.04*min(1.0,inv_power))
-        charm=self._clamp(0.5 + 0.10*min(1.0,coins/25.0) + 0.08*min(1.0,len(getattr(game,'tags',set()))/8.0))
-        recent_actions=getattr(getattr(game,'world_events',None),'action_counts',{}) or {}
-        discovery=min(1.0,(recent_actions.get('survey',0)+recent_actions.get('activate',0))/18.0)
-        relations=min(1.0,(len(getattr(game,'tags',set())) + len(getattr(getattr(game,'quests',None),'completed',[]) or []))/16.0)
-        resonance=self._clamp(0.22*min(1.0,combo/8.0)+0.55*min(1.0,abs(float(rms))*1.8)+0.23*min(1.0,float(getattr(getattr(game,'music',None),'dj',0.0))))
-        influence=self._clamp(0.25*min(1.0,score/100.0)+0.35*min(1.0,level/12.0)+0.40*min(1.0,interact/20.0))
-        memory=self._clamp(len(getattr(getattr(game,'world_events',None),'history',[]))/24.0 if getattr(game,'world_events',None) else 0.0)
-        strange=self._clamp(0.35*abs(math.sin(float(getattr(game,'t',0.0))*MEUM)) + 0.65*_residue(self.seed,f"strange:{int(float(getattr(game,'t',0.0))//5)}"))
-        self.values.update({
-            'survival':hp, 'possessions':self._clamp((inv_count/12.0)*0.55+(coins/40.0)*0.2+(points/80.0)*0.1+min(1.0,inv_power)*0.15),
-            'fortune':self._clamp(0.55*luck+0.45*charm), 'relations':relations,
-            'resonance':resonance, 'curiosity':discovery, 'influence':influence,
-            'memory':memory, 'strangeness':strange,
-        })
-        self.details={
-            'deaths':self.deaths,'lives':self.lives,'score':round(score,2),'level':level,
-            'inventory':inv_count,'coins':coins,'points':points,'interactability':interact,
-            'luck':round(luck,3),'charm':round(charm,3),'rarity_live_assets':self.asset_births,
-        }
-        # Each measure can become an audiovisual motif. Low-ranked measures are
-        # quieter and less frequent, preserving the hierarchy.
-        for rank,name,_ in self.DEFINITIONS:
-            v=self.values[name]
-            if rank==1 and v<0.22: reason='survival pressure'
-            elif rank==2 and v>0.72: reason='possession field saturated'
-            elif rank==3 and v>0.74: reason='fortunate convergence'
-            elif rank>=4 and v>0.78: reason='secondary resonance'
-            else: continue
-            rarity=self.rarity(name,game)
-            if rarity > 0.5 or rank<=3:
-                self._emit(game,name,v,rarity,reason)
-
-    def on_death(self, game):
-        self.deaths+=1
-        self.lives=max(0,self.lives-1)
-        if self.lives<=0:
-            self.lives=3
-        try:
-            game.score=max(0.0,float(game.score)*0.85)
-            game.hp=100.0
-            game.player_x=game.player_z=0.0
-            game.combo=0
-            game.push_status(f"[CRITICAL] death {self.deaths} — lives {self.lives} — respawned")
-            game.sfx.trigger("critical:death",1.0)
-        except Exception:
-            pass
-
+class CharacterProgression:
+    def __init__(self,seed):
+        self.seed=_safe_int_seed(seed); self.experience=0.0; self.freedom=1.0; self.design={}
+    def cycle_design(self,key,amount=0.1):
+        k=str(key); self.design[k]=(float(self.design.get(k,0.0))+float(amount))%1.0
+        self.experience=max(0.0,min(1.0,self.experience+0.01+0.02*abs(float(amount))))
+        self.freedom=max(0.55,min(1.0,self.freedom))
+        return self.design[k]
     def snapshot(self):
-        return {"values":dict(self.values),"details":dict(self.details),"deaths":self.deaths,"lives":self.lives,
-                "asset_births":self.asset_births}
+        return {"experience":float(self.experience),"freedom":float(self.freedom),"design":dict(self.design)}
 
+class ObjectScaleRule:
+    @staticmethod
+    def factor(seed,kind,label=""):
+        k=str(kind).lower()
+        if k in ("tree","plant","ridge","tower"):
+            return 1.75 if _residue(_safe_int_seed(seed),f"scale:{k}:{label}")>=0.5 else 0.25
+        return 1.0
 
-class WorldEventDefinition:
-    """Data-only event grammar: events emerge from world/player state.
-
-    Definitions describe what *can* happen; they do not force a world to contain
-    the event.  A deterministic field chooses whether/when the definition fires.
-    """
-    def __init__(self, name, weight=0.2, cooldown=6.0, actions=(), rare_object=None):
-        self.name=str(name); self.weight=float(weight); self.cooldown=float(cooldown)
-        self.actions=tuple(actions); self.rare_object=rare_object
-
-class TemporalSeedDynamics:
-    """Deterministic time-domain expression of a seed.
-
-    The seed itself never changes.  Instead, elapsed *simulation time* changes
-    how that fixed seed is expressed: an initial BUILD phase gathers energy, a
-    MODULATE phase reshapes the field, and a STABILIZE phase returns toward the
-    seed's baseline.  The cycle repeats on a deterministic epoch so long-running
-    sessions continue to evolve without becoming non-reproducible.
-    """
-    BUILD=14.0
-    MODULATE=34.0
-    STABILIZE=16.0
-    EPOCH=BUILD+MODULATE+STABILIZE
-    def __init__(self, seed):
-        self.seed=int(seed)&0x7fffffff
-        self.t=0.0
-        self.stage='build'
-        self.phase=0.0
-        self.intensity=0.0
-        self.stability=0.0
-        self.history=[]
-
-    def _clamp(self,x):
-        return max(0.0,min(1.0,float(x)))
-
-    def update(self,t):
-        self.t=max(0.0,float(t))
-        local=self.t%self.EPOCH
-        if local < self.BUILD:
-            self.stage='build'; u=local/self.BUILD
-            self.phase=u; self.intensity=0.25+0.75*u; self.stability=0.12*u
-        elif local < self.BUILD+self.MODULATE:
-            self.stage='modulate'; u=(local-self.BUILD)/self.MODULATE
-            self.phase=u; self.intensity=1.0; self.stability=0.12+0.38*u
-        else:
-            self.stage='stabilize'; u=(local-self.BUILD-self.MODULATE)/self.STABILIZE
-            self.phase=u; self.intensity=1.0-0.65*u; self.stability=0.50+0.50*u
-        self.history.append((round(self.t,4),self.stage,round(self.intensity,4),round(self.stability,4)))
-        self.history=self.history[-120:]
-        return self.snapshot()
-
-    def field(self, domain, t=None, amplitude=1.0):
-        if t is not None:
-            self.update(t)
-        base=_residue(self.seed, f'temporal:base:{domain}')
-        epoch=int(self.t//self.EPOCH)
-        moving=_residue(self.seed, f'temporal:move:{domain}:{epoch}:{self.stage}')
-        wave=0.5+0.5*vg_sin(self.phase*math.tau + _residue(self.seed,f'temporal:phase:{domain}')*math.tau)
-        # Stable baseline + time-varying seed expression.  At stabilization the
-        # modulation contracts rather than leaving the world permanently drifting.
-        expr=base*(1.0-self.intensity*0.42) + moving*(self.intensity*0.42)
-        expr=expr*(0.72+0.28*wave)
-        return self._clamp(expr*float(amplitude))
-
-    def snapshot(self):
-        return {'t':self.t,'stage':self.stage,'phase':self.phase,
-                'intensity':self.intensity,'stability':self.stability,
-                'epoch':int(self.t//self.EPOCH)}
-
-class EmergentWorldEvents:
-    """Deterministic event graph connecting world events, player actions and objects."""
-    DEFINITIONS=(
-        WorldEventDefinition('meteorite', .16, 8.0, ('impact','ejecta'), 'meteor_core'),
-        WorldEventDefinition('aurora_shift', .10, 14.0, ('sky','facets'), 'sky_shard'),
-        WorldEventDefinition('rift_opening', .075, 18.0, ('rift','portal'), 'rift_seed'),
-        WorldEventDefinition('ancient_wake', .045, 28.0, ('wake','echo'), 'ancient_relay'),
-        WorldEventDefinition('wild_hunt', .12, 12.0, ('spawn','track'), 'hunt_totem'),
-    )
-    def __init__(self, seed):
-        self.seed=int(seed)&0x7fffffff; self.cooldowns={}; self.active=[]; self.rare_objects=[]
-        self.action_counts={}; self.last_action_t={}
-    def player_action(self, game, action, amount=1):
-        a=str(action); self.action_counts[a]=self.action_counts.get(a,0)+int(amount)
-        self.last_action_t[a]=float(getattr(game,'t',0.0))
-        # Action history is an input to future event likelihood, not a forced event.
-    def _likelihood(self, game, d, rms):
-        region=getattr(game,'_current_region',('',0)) or ('',0)
-        name,tier=(region[0],region[1]) if isinstance(region,tuple) else ('',0)
-        gate=game.activity_gate.event_probability(d.name, region_name=name, region_tier=tier,
-            player_tags=getattr(game,'tags',set()), hp=getattr(game,'hp',100),
-            objective=getattr(game,'objective',None), free_play=getattr(game,'free_play',True),
-            audio_rms=rms, phase=float(getattr(game,'t',0.0))*MEUM,
-            energy=min(1.0,abs(float(rms))*1.8+.25))
-        # Player actions and world history modulate likelihood.  They never create
-        # an event directly; the deterministic roll still decides realization.
-        activity=sum(self.action_counts.get(k,0) for k in ('harvest','activate','combat','survey','move'))
-        recent=sum(1 for t in self.last_action_t.values() if float(getattr(game,'t',0))-t < 12.0)
-        # Temporal seed expression makes event likelihood build, modulate, then
-        # stabilize. It shapes probability only; the deterministic roll still
-        # decides whether an event actually materializes.
-        temporal=getattr(game,'temporal_seed',None)
-        tf=temporal.field('event:'+d.name, getattr(game,'t',0.0), amplitude=1.0) if temporal else 0.5
-        stage_boost={'build':0.88,'modulate':1.18,'stabilize':0.96}.get(getattr(temporal,'stage','build'),1.0)
-        return max(0.0,min(.82,d.weight*(.45+.75*gate)*(1+.025*min(12,activity))*(1+.04*recent)*(0.86+0.28*tf)*stage_boost))
-    def _spawn_rare(self, game, d, window):
-        # WORLD-SPACE CONTRACT: event coordinates belong to the seed/world, not
-        # to whoever happens to be looking at them.  Returning to the same
-        # coordinates reconstructs the same event anchor.
-        cell_x=int((_residue(self.seed,f'rare:cellx:{d.name}:{window}')-.5)*128)
-        cell_z=int((_residue(self.seed,f'rare:cellz:{d.name}:{window}')-.5)*128)
-        x=(cell_x + _residue(self.seed,f'rare:x:{d.name}:{window}'))*12.0
-        z=(cell_z + _residue(self.seed,f'rare:z:{d.name}:{window}'))*12.0
-        obj={'id':f'{d.name}:{window}','kind':d.rare_object,'x':x,'z':z,'age':0.0,
-             'life':18+24*_residue(self.seed,f'rare:life:{d.name}:{window}'),
-             'event':d.name,'usable':True}
-        self.rare_objects.append(obj); self.active.append({'event':d.name,'window':window,'age':0.0})
-        game.push_status(f'[EVENT] {d.name} emerged — rare object: {d.rare_object}')
-        try: game.sfx.trigger('chime',.35)
-        except Exception: pass
-    def tick(self, game, dt, rms=0.0):
-        t=float(getattr(game,'t',0.0)); window=int(t//4.0)
-        for d in self.DEFINITIONS:
-            self.cooldowns[d.name]=max(0.0,self.cooldowns.get(d.name,0.0)-float(dt))
-            if self.cooldowns[d.name]>0: continue
-            roll=_residue(self.seed,f'event:{d.name}:{window}')
-            if roll < self._likelihood(game,d,rms):
-                # One realization per definition/window; cooldown controls density.
-                self._spawn_rare(game,d,window); self.cooldowns[d.name]=d.cooldown
-        kept=[]
-        for o in self.rare_objects:
-            o['age']+=float(dt)
-            if o['age']<o['life']: kept.append(o)
-        self.rare_objects=kept[-24:]
-        self.active=[a for a in self.active if a['age']<20]
-
-class MeteorEventSystem:
-    """Deterministic world events: rare meteor strikes with visible aftermath.
-
-    Event identity comes from seed + integer event window + spatial cell.  The
-    statistical event gate controls likelihood only; it never changes player
-    controls or camera state.
-    """
-    def __init__(self, seed):
-        self.seed = int(seed) & 0x7FFFFFFF
-        self.impacts = []
-        self.last_window = -1
-        self.cooldown = 0.0
-
-    def tick(self, game, dt, audio_rms=0.0):
-        self.cooldown = max(0.0, self.cooldown - float(dt))
-        # 8-second deterministic event windows; multiple cells give spatial variety.
-        window = int(float(getattr(game, 't', 0.0)) // 8.0)
-        if window != self.last_window and self.cooldown <= 0.0:
-            self.last_window = window
-            region = getattr(game, '_current_region', ('', 0))
-            region_name = region[0] if isinstance(region, tuple) else ''
-            region_tier = region[1] if isinstance(region, tuple) and len(region)>1 else 0
-            phase = float(getattr(game, 't', 0.0)) * MEUM
-            chance = game.activity_gate.event_probability(
-                'meteorite', region_name=region_name, region_tier=region_tier,
-                player_tags=getattr(game, 'tags', set()), hp=getattr(game, 'hp',100),
-                objective=getattr(game, 'objective',None), free_play=getattr(game,'free_play',True),
-                audio_rms=audio_rms, phase=phase, energy=min(1.0, abs(float(audio_rms))*1.8+0.35))
-            for cell in range(3):
-                roll=_residue(self.seed, f'meteor:{window}:{cell}')
-                if roll >= chance * (0.22 + 0.24*cell):
-                    continue
-                ox=(_residue(self.seed, f'meteor:x:{window}:{cell}')-.5)*28.0
-                oz=(_residue(self.seed, f'meteor:z:{window}:{cell}')-.5)*28.0
-                self.impacts.append({
-                    # Absolute world-space meteor location: never generated from
-                    # the player's current position.
-                    'window':window,'x':(int((_residue(self.seed,f'meteor:cellx:{window}:{cell}')-.5)*128)+_residue(self.seed,f'meteor:x:{window}:{cell}'))*12.0,
-                    'z':(int((_residue(self.seed,f'meteor:cellz:{window}:{cell}')-.5)*128)+_residue(self.seed,f'meteor:z:{window}:{cell}'))*12.0,
-                    'age':0.0, 'life':4.5+3.0*_residue(self.seed,f'meteor:life:{window}:{cell}'),
-                    'power':0.55+0.9*_residue(self.seed,f'meteor:p:{window}:{cell}'),
-                    'radius':1.0+2.4*_residue(self.seed,f'meteor:r:{window}:{cell}')})
-                game.push_status('[EVENT] meteorite detected — impact field generated')
-                try: game.sfx.trigger('whoosh', 0.8)
-                except Exception: pass
-            self.cooldown=1.5
-        kept=[]
-        for m in self.impacts:
-            m['age'] += float(dt)
-            if m['age'] < m['life']:
-                kept.append(m)
-            elif m['age'] < m['life'] + 0.5:
-                try: game.sfx.trigger('thud', 0.7)
-                except Exception: pass
-        self.impacts=kept[-12:]
+class HomeBase:
+    def __init__(self,seed,angle=0.0):
+        self.seed=_safe_int_seed(seed); self.angle=float(angle); self.x=math.cos(self.angle); self.z=math.sin(self.angle); self.owned=False
+    def nearby(self,g,reach=0.08):
+        return math.hypot(float(getattr(g,"player_x",0.0))-self.x,float(getattr(g,"player_z",0.0))-self.z)<=float(reach)
+    def ui_nearby(self,g): return self.nearby(g,0.12)
+    def journal_priority(self,g=None): return 0.72+0.28*_residue(self.seed,"home:journal")
 
 class Game:
     def __init__(self, host_mode=False, port=None, connect=None):
+        self.meta = dict(COMPOSITION_META or {}) if isinstance(COMPOSITION_META, dict) else {}
         self.id = IDENTITY
         self.online = bool(self.id.get("online"))
         self.host_mode = bool(host_mode) and self.online
@@ -3426,10 +3629,6 @@ class Game:
         _goava = bool(self.id.get("goava_active") or ("hook_live_dj_goava" in (self.id.get("gameplay_hooks") or [])))
         _rnd = bool(self.id.get("randomizer_active") or ("hook_randomizer_field" in (self.id.get("gameplay_hooks") or [])))
         _pl = bool(self.id.get("phase_lock_active") or ("hook_phase_lock_rings" in (self.id.get("gameplay_hooks") or [])))
-        # TEMPORAL_SEED_2026: the seed is immutable; elapsed simulation time
-        # changes its expression through build -> modulate -> stabilize phases.
-        self.temporal_seed = TemporalSeedDynamics(self.id["seed"])
-        self.temporal_seed.update(0.0)
         # Engine mask: Randomizer / Phase-lock / GOAVA control the game world
         # the same way they control composition — not instrument count.
         self.engine_mask = {
@@ -3445,49 +3644,21 @@ class Game:
             topology=_topo,
         )
         self.scene._engine_mask = dict(self.engine_mask)
-        # Carry the writer's actual pattern-length lattice into the scenograph.
-        # Never use Python's process-salted hash for this mapping.
-        try:
-            pl = self.id.get("pattern_lengths") or {}
-            if isinstance(pl, dict):
-                vals = [max(1, int(v)) for _, v in sorted(pl.items(), key=lambda kv: str(kv[0]))]
-            elif isinstance(pl, (list, tuple)):
-                vals = [max(1, int(v)) for v in pl]
-            else:
-                vals = []
-        except Exception:
-            vals = []
-        if not vals:
-            vals = [16]
-        self.scene._algorithm_pattern_lengths = tuple(vals)
-        self.sequence_control = SequenceInfluence(self.id["seed"], self.scene._algorithm_pattern_lengths)
-        self.scene.sequence_control = self.sequence_control
-        try:
-            self.music.sequence_control.pattern_lengths = tuple(self.scene._algorithm_pattern_lengths)
-        except Exception:
-            pass
-        for _i, _layer in enumerate(self.scene.layers):
-            _plen = self.scene._algorithm_pattern_lengths[_i % len(self.scene._algorithm_pattern_lengths)]
-            _layer["pattern_length"] = _plen
-            # Scale the discrete Z phase to the writer span.  The residue is
-            # deterministic; the modulo makes it a true cyclic pattern phase.
-            _raw = int(_layer.get("z_step", 0))
-            _layer["z_step"] = _raw % _plen
-            _layer["pattern_span"] = _plen
         # Playlist / step-algo / composition fingerprints tilt which book fractal
         # set is prevalent — same pathway the host video uses.
         try:
             fp = str(self.id.get("composition_fingerprint") or "0")
             sa = str(self.id.get("world_fingerprint") or "0")
-            self.scene._playlist_hash = int(hashlib.sha256((fp+"|"+sa).encode("utf-8")).hexdigest()[:8],16) & 0x7FFFFFFF
+            self.scene._playlist_hash = int.from_bytes(hashlib.sha256((fp + "\0" + sa).encode("utf-8", "replace")).digest()[:4], "big") & 0x7FFFFFFF
         except Exception:
             self.scene._playlist_hash = 0
         self.music = MusicBed(
             self.id["seed"],
             algo_fp=self.id.get("composition_fingerprint", "0"),
-            dj_goava="hook_live_dj_goava" in (self.id.get("gameplay_hooks") or []),
+            dj_goava=bool(_goava or ("hook_live_dj_goava" in (self.id.get("gameplay_hooks") or []))),
             dj_random="hook_live_dj_parametric" in (self.id.get("gameplay_hooks") or []),
             mix=0.40,
+            goava_activation=(self.meta or {}).get("goava_activation"),
         )
         self.objective = self.id.get("objective", "survey")
         self.difficulty = self.id.get("difficulty", "standard")
@@ -3495,15 +3666,23 @@ class Game:
         # Procedural level geometry from seed + level_type (generative, not fixed mesh)
         self.level_geometry = self._generate_level_geometry(
             _safe_int_seed(self.id["seed"]) & 0x7FFFFFFF, self.level_type)
+        self.planetary = PlanetaryWorld(_safe_int_seed(self.id["seed"]))
+        self.sprite_grammar = SpriteGrammar(_safe_int_seed(self.id["seed"]))
+        self.physics_mode = "planetary_gravity"
         # FREE_PLAY_2026: open_world / sandbox topologies (and any genre whose
         # hook is the free-roam hook) are genuinely open — no forced objective
         # completion loop. This is what "open world" is supposed to mean; it
         # used to still gate progress behind clearing sigils/resources like
         # every other topology, which is why every generated game converged on
         # the same "collect the sigils" feel regardless of genre.
-        self.free_play = _topo in ("open_world", "sandbox") or (
-            "hook_world_free_roam" in (self.id.get("gameplay_hooks") or [])
-        )
+        # GROOVEBOX_R23R_OPEN_WORLD_ALWAYS_20261101: every generated game is open world.
+        self.free_play = True
+        self.features = FeatureGrammar(self.id["seed"])
+        self.avatar = None            # set from the character number (start questionnaire)
+        self.chat_compose = None      # in-frame chat line (Enter)
+        self.world_pref = 0.5         # own-world share wanted: 1 my world, 0 their world, 0.5 blend
+        self.world_peer = None        # {"name","seed","pref"} of the other player
+        self.questionnaire = None
         self.difficulty_mult = {
             "tutorial": 0.5, "standard": 1.0, "master": 1.7, "meum_insane": 2.4,
         }.get(self.difficulty, 1.0)
@@ -3523,13 +3702,7 @@ class Game:
         # ------------------------------------------------------------------
         _obj0 = str(self.objective or "survey").lower()
         _hooks = list(self.id.get("gameplay_hooks") or [])
-        # Sigils are an explicit Nexus mechanic only.  A genre hook may mention
-        # sigils as vocabulary/visual grammar, but that must never silently turn
-        # the whole game into a sigil-collection game.  An explicit manifest
-        # opt-in can still request them for a custom exported game.
-        # SIGIL_OPT_IN_2026: sigils are never a default spawn/lock mechanic.
-        # They exist only when an exported identity explicitly opts in.
-        _want_sigils = bool(self.id.get("force_sigils", False))
+        _want_sigils = False   # open world: no sigil loop (historically over-produced)
         _sigil_n = int(self.id.get("sigil_count", 8) or 8) if _want_sigils else 0
         self.sigils = SigilRing(self.id["seed"], count=max(0, _sigil_n))
         self.primary_focus = (
@@ -3584,14 +3757,24 @@ class Game:
             self.waypoints = WaypointTrail(_seed)
             self.pve = PveEncounter(_seed)
         self.items = ItemCatalog(self.id["seed"])
+        # STARTER_NUMERIC_IDENTITY_2026: every item carries a tier and a
+        # deterministic audible signature; tier-0 supplies start in inventory.
+        for _ii, _d in enumerate(self.items.defs):
+            _d["tier"] = 0 if _ii < min(3, len(self.items.defs)) else 1 + int(2 * _residue(_safe_int_seed(self.id["seed"]), f"tier:{_ii}"))
+            _d["kind"] = ("tool", "event", "interaction")[_ii % 3]
+            _d["sound"] = _numeric_sound_signature(self.id["seed"], _d["id"], (_d.get("value",0), _d.get("power",0)))
+            if _d["tier"] == 0:
+                self.items.grant(_ii, 1)
         self.actions = ActionCatalog(self.id["seed"])
-        self.starter_pack = self.items.grant_starter_pack()
-        self.home = HomeOwnershipSystem(self.id["seed"])
+        self.character = CharacterProgression(self.id["seed"])
+        self.quick_slots = [d["id"] for d in self.items.defs[:9]]
+        _home_angle = meum_angle(_safe_int_seed(self.id["seed"]) + 17)
+        self.home = HomeBase(self.id["seed"], _home_angle)
+        self.player_x, self.player_z = self.home.x + 1.0, self.home.z + 1.0
         self.quests = QuestLog(self.id["seed"])
         self.purse = CoinPurse(self.id["seed"])
         self.store = Store(self.id["seed"], self.items)
         self.npcs = NPCRoster(self.id["seed"])
-        self.npc_activity = NPCActivitySystem(self.id["seed"], self.npcs)
         self.pvp = PvpArena(self.id["seed"])
         self.assets = InstrumentAssetBridge(self.id)
         self.sfx = self.assets.sfx
@@ -3614,9 +3797,6 @@ class Game:
             self.invites.append(e)
         _cseed = _safe_int_seed(self.id["seed"]) & 0x7FFFFFFF
         self.activity_gate = ProtectedActivityGate(_cseed)
-        self.meteors = MeteorEventSystem(_cseed)
-        self.world_events = EmergentWorldEvents(_cseed)
-        self.critical = CriticalMeasureSystem(_cseed)
         # Composition engines bias which activity classes the music-gate prefers.
         try:
             em = getattr(self, "engine_mask", {}) or {}
@@ -3653,20 +3833,6 @@ class Game:
         self.region_state = {}
         self._last_region_index = None
         self.sandbox_mode = True
-        # WoW-scale chunk streamer (multithreaded far LODs)
-        try:
-            self.chunks = WorldChunkStreamer(self.id["seed"], workers=2)
-        except Exception:
-            self.chunks = None
-        self._visible_chunks: List[dict] = []
-        # Playlist → engine-mask attenuation (goals of each canonical engine)
-        self.engine_attenuation = {
-            "randomizer": 1.0,   # goal: spectral scatter / density
-            "phase_lock": 1.0,   # goal: phase congruence / grid
-            "goava": 1.0,        # goal: pure-tone / lattice identity
-            "euclidean": 1.0,    # goal: rhythmic structure
-            "seeded": 1.0,       # goal: seed-authored variation
-        }
         self.hotseat = {"active": False, "games": 0, "friend_called": 0}
         self.move = {"dx": 0.0, "dy": 0.0, "dz": 0.0}
         self.aim_in = {"yaw": 0.0, "pitch": 0.0}
@@ -3687,15 +3853,7 @@ class Game:
         self.spatial_state = dict(self.id.get("spatial_state") or self.spatial_engine.snapshot(depth=3, roots=8))
         self.zoom = 1.0
         self.camera_mode = int(self.id.get("camera_mode", 0) or 0)
-        self.camera_modes = (0, 1, 2, 3, 4, 5, 6, 7)
-        # CAMERA_DIRECTOR_2026: mouse intent remains primary; these additive modes
-        # derive gentle orientation from momentum, sequence phase, and curvature.
-        self.camera_roll = 0.0
-        self.camera_roll_target = 0.0
-        self.camera_angular_velocity = 0.0
-        self._camera_prev_vx = 0.0
-        self._camera_prev_vz = 0.0
-        self._camera_orbit_phase = 0.0
+        self.camera_modes = (0, 1, 2)
         self.chess_square = None
         self.active_mini = None
         self.mini_hint = ""
@@ -3703,61 +3861,13 @@ class Game:
         self.combo = 0
         self.level = 1
         self.angle = meum_angle(_safe_int_seed(self.id["seed"]) * MEUM_INV)
-        # PLAYER_POSITION_2026: A/D and W/S are true planar movement, not orbit
-        # steering.  The old radial-angle control made left/right look like a
-        # camera spin.  Keep angle as facing/region orientation, while the
-        # Cartesian position is the authoritative world location.
-        self.player_x = 0.0
-        self.player_y = 0.0
-        self.player_z = 0.0
-        self._held_movement = {"dx": 0.0, "dy": 0.0, "dz": 0.0}
-        # PHYSICS_FIELD_2026: explicit, inspectable kinematics. Position is
-        # integrated from velocity; sequence motion is the strongest driver,
-        # while damping/inertia keep movement physical rather than teleport-like.
-        self.velocity_x = 0.0
-        self.velocity_y = 0.0
-        self.velocity_z = 0.0
-        self.acceleration_x = 0.0
-        self.acceleration_y = 0.0
-        self.acceleration_z = 0.0
-        self.physics_ground_y = 0.0
-        # FLIGHT_PROFILE_2026: every game permits Space-flight, but the seed
-        # decides how buoyant the world feels.  The player is never locked out
-        # of flight; some games are grounded/weighty, others hover, glide, or
-        # become strongly buoyant.
-        _flight_r = _residue(self.id["seed"], "flight/profile")
-        if _flight_r < 0.18:
-            self.flight_profile = "grounded-light"; self.fly_speed = 2.4; self.physics_gravity = -2.8; self.flight_assist = 0.08
-        elif _flight_r < 0.42:
-            self.flight_profile = "glide"; self.fly_speed = 3.1; self.physics_gravity = -0.9; self.flight_assist = 0.22
-        elif _flight_r < 0.70:
-            self.flight_profile = "hover"; self.fly_speed = 3.8; self.physics_gravity = -0.15; self.flight_assist = 0.55
-        else:
-            self.flight_profile = "buoyant"; self.fly_speed = 4.8; self.physics_gravity = 0.0; self.flight_assist = 0.88
-        self.fly_enabled = True
-        self.physics_drag = 5.5
-        self.physics_max_speed = 7.5
-        self.physics_history = []
-        self.physics_history_max = 180
-        self.physics_impulse = 0.0
         self.score = 0.0
         self.hp = 100.0
         self.t = 0.0
         self.running = True
-        self.steer = 0.0
-        self.camera_yaw = 0.0
-        self.camera_yaw_target = 0.0
-        self.camera_pitch = 0.0
-        self.camera_pitch_target = 0.0
-        self.camera_pan_x = 0.0
-        self.camera_pan_y = 0.0
-        self.audio_enabled = True
-        self.audio_stream = None
-        self.audio_music = MusicBed(self.id.get("seed",0), mix=0.42, master_volume=0.95)
-        self.audio_lock = threading.RLock()
+        self.steer = 0.0  # player-authored orbit bias in [-1, 1] — deterministic per input
         # Host-only remote player state: name -> [angle, score, steer]
         self._remote_steers = {}
-        self._remote_design = {}
         # Client reconciliation state
         self.remotes = {}
         self.last_snap = {}
@@ -3765,15 +3875,9 @@ class Game:
         self.chat_log = []
         self.player_name = "Player"
         self._objective_done = False
-        self.selected_tool = "pulse"
-        self.tool_index = 0
         self._teleport_cd = 0.0
         self._npc_cd = 0.0
         self.tags = set(["starter"])  # player tags
-        self.character = CharacterDecorationSystem(self.id["seed"])
-        self.character.record_design(source="local")
-        self.quick_slots = [None] * 9
-        self.selection_index = 0
 
         # GAME_FILE_TASKS_2026: gameplay recorder (deterministic, IN/OUT files).
         self.rec = GameplayRecorder(self.id["seed"], meta={
@@ -3853,6 +3957,55 @@ class Game:
         if st is None:
             return {"region": None}
         return dict(st)
+
+    # --- persistent character / home / numeric interaction surface ----------
+    def equip_quick_slot(self, slot):
+        try: idx=int(slot)-1
+        except Exception: return False
+        if idx<0 or idx>=len(self.quick_slots): return False
+        iid=self.quick_slots[idx]
+        if self.items.inventory.get(iid,0)<=0:
+            d=next((x for x in self.items.defs if x["id"]==iid),None)
+            if d is not None: self.items.grant(self.items.defs.index(d),1)
+        return bool(self.items.equip(iid))
+
+    def interaction_items(self):
+        out=[]
+        for i,d in enumerate(self.items.defs):
+            out.append({"id":d["id"],"kind":d.get("kind",("tool","event","interaction")[i%3]),"name":d.get("name",d["id"]),"sound":d.get("sound",{})})
+        # guarantee tool + event affordances even for unusually short catalogs
+        kinds={x["kind"] for x in out}
+        if "tool" not in kinds: out.append({"id":"tool_compat","kind":"tool","name":"Tool","sound":_numeric_sound_signature(self.id["seed"],"tool")})
+        if "event" not in kinds: out.append({"id":"event_compat","kind":"event","name":"Event","sound":_numeric_sound_signature(self.id["seed"],"event")})
+        return out
+
+    def select_zero_item(self, index=0):
+        opts=self.interaction_items()
+        if not opts: return None
+        return opts[int(index)%len(opts)]
+
+    def zero_menu_text(self):
+        lines=["0 — NOTHING EQUIPPED"]
+        for d in self.items.defs[:9]:
+            snd=d.get("sound") or {}
+            lines.append(f"{d['id']} {d.get('name','ITEM')} — {float(snd.get('freq',0.0)):.2f} Hz")
+        return "\n".join(lines)
+
+    def refine_starter_supplies(self):
+        # Lossy by design: crafting consumes one starter unit without silently
+        # creating replacement inventory mass.
+        for d in self.items.defs:
+            if d.get("tier")==0 and self.items.inventory.get(d["id"],0)>0:
+                self.items.inventory[d["id"]]-=1
+                if self.items.inventory[d["id"]]<=0: self.items.inventory.pop(d["id"],None)
+                return f"CRAFTED refined {d.get('name',d['id'])}"
+        return "CRAFTED nothing — starter supplies exhausted"
+
+    def interact(self):
+        if self.home is not None and self.home.nearby(self):
+            self.home.owned=True
+            return "home"
+        return "world"
 
     # --- networking ---------------------------------------------------------
     def toggle_host_mode(self):
@@ -3950,28 +4103,22 @@ class Game:
         """Where you are — angle, zoom, pitch, region, topology."""
         reg = self._current_region
         reg_s = f"{reg[0]} tier={reg[1]}" if reg else "open field"
-        return {
+        pp=getattr(self,"planetary",None)
+        out={
             "angle_rad": round(float(getattr(self, "angle", 0.0) or 0.0), 4),
             "angle_deg": round(math.degrees(float(getattr(self, "angle", 0.0) or 0.0)) % 360.0, 1),
             "zoom": round(float(getattr(self, "zoom", 1.0) or 1.0), 3),
             "pitch": round(float(getattr(self, "pitch", 0.0) or 0.0), 3),
-            "yaw": round(float(getattr(self, "camera_yaw", 0.0) or 0.0), 3),
-            "fly_y": round(float(getattr(self, "player_y", 0.0) or 0.0), 3),
-            "vy": round(float(getattr(self, "velocity_y", 0.0) or 0.0), 3),
             "region": reg_s,
             "topology": str(self.id.get("topology") or "open_world"),
             "t": round(float(getattr(self, "t", 0.0) or 0.0), 2),
-            "speed": round(math.hypot(float(getattr(self, "velocity_x", 0.0)), float(getattr(self, "velocity_z", 0.0))), 3),
-            "vx": round(float(getattr(self, "velocity_x", 0.0)), 3),
-            "vz": round(float(getattr(self, "velocity_z", 0.0)), 3),
+            "physics_mode": getattr(self,"physics_mode","planetary_gravity"),
+            "position_xyz": [round(float(x),2) for x in pp.pos] if pp else [0.0,0.0,0.0],
+            "velocity_xyz": [round(float(x),2) for x in pp.vel] if pp else [0.0,0.0,0.0],
+            "gravity_xyz": [round(float(x),4) for x in pp.gravity] if pp else [0.0,0.0,0.0],
+            "camera_forward_perpendicular_to_gravity": True,
         }
-
-    def temporal_seed_readout(self):
-        ts=getattr(self, "temporal_seed", None)
-        if ts is None:
-            return "SEED TIME FIELD: static"
-        return (f"SEED TIME FIELD: {ts.stage.upper()} · epoch {int(ts.t//ts.EPOCH)} · "
-                f"expression {ts.intensity:.2f} · stability {ts.stability:.2f}")
+        return out
 
     def active_elements(self):
         """List every currently relevant feature with a short readout value.
@@ -3979,35 +4126,12 @@ class Game:
         Used by the ESC menu and the viewport overlay so the player always
         sees what is live and what data it is manipulating.
         """
-        _temporal_line = self.temporal_seed_readout()
         el = []
         pos = self.position_readout()
         el.append({"id": "position", "label": "Position",
-                   "value": f"yaw={math.degrees(pos['yaw'])%360:.1f}°  pitch={math.degrees(pos['pitch']):+.1f}°  zoom={pos['zoom']}  @ {pos['region']}"})
+                   "value": f"θ={pos['angle_deg']}°  zoom={pos['zoom']}  pitch={pos['pitch']}  @ {pos['region']}"})
         el.append({"id": "time", "label": "Time",
                    "value": f"t={pos['t']}s  topo={pos['topology']}"})
-        el.append({"id": "temporal_seed", "label": "SEED · TIME EXPRESSION",
-                   "value": _temporal_line + " · seed remains immutable; time changes expression"})
-        el.append({"id": "physics", "label": "PHYSICS · movement state",
-                   "value": (f"speed={pos['speed']:.2f}  vx={pos['vx']:+.2f}  vy={pos['vy']:+.2f}  vz={pos['vz']:+.2f}  "
-                             f"drag={float(getattr(self, 'physics_drag', 5.5)):.2f}  "
-                             f"flight={getattr(self,'flight_profile','hover')}  "
-                             f"samples={len(getattr(self, 'physics_history', []) or [])}")})
-        el.append({"id": "camera_director", "label": "CAMERA · rotation instrument",
-                   "value": (f"mode={self.camera_mode_name()}  yaw={math.degrees(float(getattr(self,'camera_yaw',0.0)))%360:.1f}°  "
-                             f"pitch={math.degrees(float(getattr(self,'camera_pitch',0.0))):+.1f}°  "
-                             f"roll={math.degrees(float(getattr(self,'camera_roll',0.0))):+.2f}°  "
-                             f"angular_v={float(getattr(self,'camera_angular_velocity',0.0)):+.2f} rad/s")})
-        el.append({"id": "annotation", "label": "WORLD ANNOTATION",
-                   "value": "player position is integrated from velocity; sequence step drives target motion; sound follows at 0.5×"})
-        try:
-            el.append({"id": "sequence_control", "label": "Sequence conductor",
-                       "value": (f"step={int(getattr(self, 'sequence_step', 0))}  "
-                                 f"phase={float(getattr(self, 'sequence_phase', 0.0)):.3f}  "
-                                 f"movement×{float(getattr(self, 'sequence_motion_factor', 1.0)):.2f}  "
-                                 f"vibration×{float(getattr(self, 'sequence_vibration_factor', 0.5)):.2f}")})
-        except Exception:
-            pass
 
         live = sorted(getattr(self, "_live_activities", set()) or [])
         el.append({"id": "activities", "label": "Live activities",
@@ -4065,16 +4189,6 @@ class Game:
                              f"score={float(getattr(self, 'score', 0) or 0):.1f}  "
                              f"level={int(getattr(self, 'level', 1) or 1)}  "
                              f"combo={int(getattr(self, 'combo', 0) or 0)}")})
-        try:
-            c=self.critical
-            d=c.details
-            el.append({"id":"critical_1","label":"CRITICAL 1 · Survival","value":f"deaths={d.get('deaths',0)}  lives={d.get('lives',3)}  score={d.get('score',0):.1f}  level={d.get('level',1)}"})
-            el.append({"id":"critical_2","label":"CRITICAL 2 · Possessions","value":f"items={d.get('inventory',0)}  coins={d.get('coins',0)}  points={d.get('points',0)}  interactability={d.get('interactability',0)}"})
-            el.append({"id":"critical_3","label":"CRITICAL 3 · Luck + Charm","value":f"luck={d.get('luck',0.5):.3f}  charm={d.get('charm',0.5):.3f}  fortune={c.values.get('fortune',0):.3f}"})
-            el.append({"id":"critical_more","label":"Generative measures","value":"  ".join(f"{n}={c.values.get(n,0):.2f}" for _,n,_ in c.DEFINITIONS[3:])})
-            el.append({"id":"critical_assets","label":"Rare asset policy","value":f"live-generated births={c.asset_births}  rule=rarity > 0.50"})
-        except Exception:
-            pass
 
         coins = getattr(getattr(self, "purse", None), "coins", 0)
         pts = getattr(getattr(self, "purse", None), "points", 0)
@@ -4148,13 +4262,121 @@ class Game:
 
     def readout_text(self, width=72):
         """Plain-text block for ESC menu, /status, and CLI HUD."""
-        lines = ["── STATUS / COMMAND MENU ──",
-                 "ESC closes menu · F1 how-to · /status reprints this",
-                 "CHAT COMMAND TREE: /help  /status  /world  /host  /client  /report",
-                 f"PANES: Q=quests J=journal I=inventory K=skills L=server B=crafting G=gameplay N=npc-life H=closet · NETWORK via L/ESC"]
+        lines = ["── STATUS ──", "ESC closes menu · F1 how-to · /status reprints this"]
         for e in self.active_elements():
             lines.append(f"  {e['label']}: {e['value']}")
         return "\n".join(lines)
+
+    # ---- GROOVEBOX_R23R_CHARACTER_NUMBER_20261101 ---------------------------
+    def set_character(self, number, position=None):
+        """Character number -> look + physics; position number -> a smartly chosen start.
+
+        Character physics (all from the number, equidistributed by irrational
+        rotations): thrust gain, gravity response, drag, carry reach and speed.
+        The start is chosen from the position number (default: the character
+        number): candidate spots around its golden-angle position are scored
+        (far from hazards, near features) and the best one becomes the landing point.
+        """
+        def _num(v, fallback):
+            try:
+                v = float(v)
+                return v if math.isfinite(v) else fallback
+            except Exception:
+                return fallback
+        n = _num(number, float(_safe_int_seed(self.id["seed"]) % 1000))
+        pnum = _num(position, n)
+        fr = lambda x: x - math.floor(x)
+        syms = self.features.symbols
+        self.avatar = {
+            "number": n,
+            "hue": fr(n * PHI_INV),
+            "symbol": syms[int(fr(n * math.sqrt(2.0)) * len(syms)) % len(syms)],
+            "speed": 0.8 + 0.4 * fr(n * MEUM_INV),
+            "reach": 0.25 + 0.2 * fr(n * math.sqrt(3.0)),
+            "thrust_gain": 5.0 + 6.0 * fr(n * math.sqrt(5.0)),
+            "gravity_scale": 0.6 + 0.8 * fr(n * math.sqrt(7.0)),
+            "drag": 0.35 * fr(n * (math.pi - 3.0) * 7.0),
+            "position_number": pnum,
+        }
+        try:
+            self.planetary.thrust_gain = self.avatar["thrust_gain"]
+            self.planetary.gravity_scale = self.avatar["gravity_scale"]
+            self.planetary.drag = self.avatar["drag"]
+        except Exception:
+            pass
+        a0 = math.tau * fr(pnum * PHI_INV + 0.5 * fr(pnum * MEUM_INV))
+        best, best_score = a0, -1e9
+        for k in range(-6, 7):
+            a = (a0 + k * math.tau / 48.0) % math.tau
+            score = -2.0 * self.hazards.damage_at(a, reach=0.35) if hasattr(self, "hazards") else 0.0
+            f = self.features.nearest(a, reach=math.pi)
+            if f is not None:
+                score -= 0.6 * abs((f["a"] - a + math.pi) % math.tau - math.pi)
+            score -= 0.02 * abs(k)
+            if score > best_score:
+                best, best_score = a, score
+        try:
+            pw = self.planetary
+            pl = pw.planets[pw.current_planet]
+            pp = pw._planet_pos(pl, pw.t)
+            rr = pl["radius"] + 1.5
+            pw.pos = _vadd(pp, (rr * math.cos(best), 0.0, rr * math.sin(best)))
+            pw.vel = (0.0, 0.0, 0.0); pw.landed = True
+        except Exception:
+            pass
+        self.angle = best
+        c = self.avatar
+        self.push_status(f"[CHARACTER] #{n:g} · glyph {c['symbol']} · thrust {c['thrust_gain']:.2f} · gravity ×{c['gravity_scale']:.2f} · drag {c['drag']:.2f} · start #{pnum:g} → {math.degrees(best):.1f}°")
+        return self.avatar
+
+    def control_lines(self):
+        """Readable key -> action table for the open-world controls."""
+        out = []
+        for name, spec in sorted((CONTROLS.get("binds") or {}).items()):
+            if isinstance(spec, dict) and spec.get("qt") and spec.get("action"):
+                out.append(f"{str(spec['qt']).replace('Key_', ''):>9}  {spec['action']}")
+        out += ["        E  detach feature branch", "        X  attach carried part", "        Z  transmute feature",
+                "    click  lock mouse (look)", "  Esc/RMB  release mouse", "       F2  main menu"]
+        return out
+
+    def remap_controls(self, text):
+        """Apply 'action=KEY, action=KEY' remaps typed in the start questionnaire."""
+        binds = CONTROLS.get("binds") or {}
+        done = []
+        for part in str(text).replace(";", ",").split(","):
+            if "=" not in part:
+                continue
+            act, key = (x.strip() for x in part.split("=", 1))
+            if not act or not key:
+                continue
+            qt = "Key_" + (key.upper() if len(key) == 1 else key[:1].upper() + key[1:])
+            for name, spec in binds.items():
+                if isinstance(spec, dict) and act.lower() in (str(spec.get("action", "")).lower(), str(name).lower()):
+                    spec["qt"] = qt; done.append(f"{spec.get('action')}→{qt[4:]}")
+        if hasattr(self, "_key_action_index"):
+            del self._key_action_index
+        self.push_status("[CONTROLS] " + (", ".join(done) if done else "no matching actions to remap"))
+        return done
+
+    def feature_action(self, kind):
+        """E detach / X attach / Z transmute the feature nearest to you."""
+        reach_angle = getattr(self, "angle", 0.0)
+        fg = self.features
+        if kind == "detach":
+            res = fg.detach(reach_angle)
+            msg = f"[FEATURE] detached {res[1][:24]} from {res[0]['sym']}{res[0]['id']} · carrying {len(fg.held)}" if res else "[FEATURE] nothing within reach"
+        elif kind == "attach":
+            res = fg.attach(reach_angle)
+            msg = f"[FEATURE] attached {res[1][:24]} to {res[0]['sym']}{res[0]['id']}" if res else "[FEATURE] carry a part and stand near a feature"
+        else:
+            res = fg.transmute(reach_angle)
+            msg = f"[FEATURE] {res['sym']}{res['id']} transmuted ({len(res['string'])} symbols)" if res else "[FEATURE] nothing within reach"
+        if res:
+            self.score += 0.5 * MEUM
+            try: self.sfx.trigger("chime", 0.5)
+            except Exception: pass
+        self.push_status(msg)
+        return res
 
     def toggle_menu(self):
         """ESC menu: pause overlay listing every active element with readout."""
@@ -4165,7 +4387,7 @@ class Game:
         self.push_status("[MENU] closed — back to world")
         return "menu closed"
 
-    # --- fixed controls (always: WASD move, mouse aim, right interact, left create) ------
+    # --- fixed controls (always: WASD move, mouse aim, click activate) ------
     @staticmethod
     def _clamp(v, lo=-1.0, hi=1.0):
         return max(lo, min(hi, float(v)))
@@ -4178,21 +4400,9 @@ class Game:
         self.move["dz"] = self._clamp(self.move["dz"] + float(dz), -1.0, 1.0)
 
     def aim_at(self, dyaw=0.0, dpitch=0.0):
-        """Stable mouse-look: accumulate into persistent camera targets.
-
-        Mouse motion is not a transient camera impulse.  It changes a target
-        yaw/pitch, and the simulation eases toward that target.  This keeps
-        aiming usable even on high-polling mice and prevents visual jitter.
-        look_sensitivity (default 0.35) scales both axes continuously.
-        """
-        try:
-            s = float(getattr(self, "look_sensitivity", 0.35) or 0.35)
-            self.camera_yaw_target = (float(getattr(self, "camera_yaw_target", self.steer)) + float(dyaw) * s) % math.tau
-            # FREE_2026: pitch is unrestricted; the projection handles any value.
-            self.camera_pitch_target = float(getattr(self, "camera_pitch_target", 0.0)) + float(dpitch) * s
-        except Exception:
-            pass
-
+        """Mouse aim: contribute to the perspective yaw/pitch this tick."""
+        self.aim_in["yaw"] = self._clamp(self.aim_in["yaw"] + float(dyaw), -0.6, 0.6)
+        self.aim_in["pitch"] = self._clamp(self.aim_in["pitch"] + float(dpitch), -0.6, 0.6)
 
     def _consume_inputs(self, dt):
         k = min(1.0, dt * 6.0)
@@ -4206,68 +4416,26 @@ class Game:
                 self.move = {"dx": 0.0, "dy": 0.0, "dz": 0.0}
                 self.aim_in = {"yaw": 0.0, "pitch": 0.0}
             return
-        # A/D and W/S are movement; mouse yaw/pitch are persistent look state.
-        # No cinematic drift is mixed into the player camera during gameplay.
-        manual_yaw = float(getattr(self, "camera_yaw_target", self.steer)) % math.tau
-        cur_yaw = float(getattr(self, "camera_yaw", self.steer)) % math.tau
-        mode = int(getattr(self, "camera_mode", 0) or 0)
-        seq_phase = float(getattr(self, "sequence_phase", 0.0))
-        seq_motion = float(getattr(self, "sequence_motion_factor", 1.0))
-        vx = float(getattr(self, "velocity_x", 0.0)); vz = float(getattr(self, "velocity_z", 0.0))
-        speed = math.hypot(vx, vz)
-        # Camera rotation schemes are additive: the mouse remains the user's
-        # intent, while physical/sequence modes provide bounded secondary bias.
-        bias = 0.0
-        if mode == 3 and speed > 0.18:  # momentum-follow
-            bias = ((math.atan2(vx, vz) - manual_yaw + math.pi) % math.tau - math.pi) * min(0.32, 0.12 + speed/24.0)
-        elif mode == 4:  # momentum orbit
-            bias = 0.16 * math.sin(seq_phase * math.tau) + 0.08 * math.sin(seq_phase * math.tau * 0.5 + 1.2)
-        elif mode == 5:  # sequence visualizer
-            bias = 0.30 * math.sin(seq_phase * math.tau) * (0.65 + 0.35 * min(1.0, seq_motion))
-        elif mode == 6:  # physics lab: nearly neutral yaw, strong roll telemetry
-            bias = 0.05 * math.sin(seq_phase * math.tau)
-        elif mode == 7:  # tactical
-            bias = 0.0
-        desired_yaw = (manual_yaw + bias) % math.tau
-        yaw_delta = (desired_yaw - cur_yaw + math.pi) % math.tau - math.pi
-        self.camera_angular_velocity = yaw_delta * min(1.0, dt * 12.0) / max(dt, 1e-6)
-        self.camera_yaw = (cur_yaw + yaw_delta * min(1.0, dt * 12.0)) % math.tau
-        self.steer = self.camera_yaw
-        # FREE_2026: pitch target and current value are unrestricted continuous.
-        manual_pitch = float(getattr(self, "camera_pitch_target", 0.0))
-        pitch_bias = -0.34 if mode == 7 else (0.10 * math.cos(seq_phase * math.tau) if mode == 5 else 0.0)
-        target_pitch = manual_pitch + pitch_bias
-        self.camera_pitch = float(getattr(self, "camera_pitch", 0.0)) + (target_pitch - float(getattr(self, "camera_pitch", 0.0))) * min(1.0, dt * 10.0)
-        self.pitch = self.camera_pitch
-        # Curvature banking: turning velocity produces a small physical camera roll.
-        dvx = vx - float(getattr(self, "_camera_prev_vx", 0.0)); dvz = vz - float(getattr(self, "_camera_prev_vz", 0.0))
-        curvature = 0.0
-        if speed > 0.2:
-            curvature = (vx * dvz - vz * dvx) / max(speed * speed, 0.25)
-        self._camera_prev_vx, self._camera_prev_vz = vx, vz
-        roll_gain = 0.16 if mode in (3, 4, 6) else (0.24 if mode == 5 else 0.0)
-        # FREE_2026: roll and zoom are unrestricted continuous camera state.
-        self.camera_roll_target = curvature * roll_gain
-        self.camera_roll += (self.camera_roll_target - float(getattr(self, "camera_roll", 0.0))) * min(1.0, dt * 8.0)
-        # zoom left free (no hard floor/ceiling)
-        held = getattr(self, "_held_movement", None) or {}
-        if (abs(float(held.get("dx", 0.0))) + abs(float(held.get("dy", 0.0))) + abs(float(held.get("dz", 0.0)))) > 1e-9:
-            self.move["dx"] = self._clamp(float(held.get("dx", 0.0)))
-            self.move["dy"] = self._clamp(float(held.get("dy", 0.0)))
-            self.move["dz"] = self._clamp(float(held.get("dz", 0.0)))
-        else:
-            for key in ("dx", "dy", "dz"):
-                self.move[key] *= max(0.0, 1.0 - k)
-        # aim_in remains only as a compatibility field for older callers.
-        self.aim_in["yaw"] = 0.0
-        self.aim_in["pitch"] = 0.0
+        self.steer = self._clamp(self.steer + self.move["dx"] + self.aim_in["yaw"])
+        # R32.6: look up / down holds where you put it (it sprang back to the default view, so you
+        # could mostly only look down); clamped to ±1.2 and Invert Y from the playability settings.
+        _inv = -1.0
+        try:
+            import game_playability as _gpl
+            _inv = 1.0 if _gpl.SETTINGS.get("invert_y") else -1.0
+        except Exception:
+            pass
+        self.pitch = max(-1.2, min(1.2, self.pitch + _inv * self.aim_in["pitch"]))
+        self.zoom = self._clamp(self.zoom + self.move["dz"] * dt * 0.25, 0.35, 2.5)
+        for key in ("dx", "dy", "dz"):
+            self.move[key] *= max(0.0, 1.0 - k)
+        self.aim_in["yaw"] *= max(0.0, 1.0 - k)
+        self.aim_in["pitch"] *= max(0.0, 1.0 - k)
+        # (no spring-back: the view stays where the player looks)
 
     def camera_mode_name(self):
-        return {
-            0: "2.5D (third-person)", 1: "First person", 2: "2D (top-down)",
-            3: "Momentum follow", 4: "Momentum orbit", 5: "Sequence visualizer",
-            6: "Physics lab", 7: "Tactical"
-        }.get(int(getattr(self, "camera_mode", 0) or 0), "2.5D (third-person)")
+        return {0: "2.5D (third-person)", 1: "First person", 2: "2D (top-down)"}.get(
+            int(getattr(self, "camera_mode", 0) or 0), "2.5D (third-person)")
 
     def cycle_camera(self, direction=1):
         modes = list(getattr(self, "camera_modes", (0, 1, 2)) or (0, 1, 2))
@@ -4275,255 +4443,53 @@ class Game:
         idx = modes.index(cm) if cm in modes else 0
         idx = max(0, min(len(modes) - 1, idx + (1 if direction >= 0 else -1)))
         self.camera_mode = modes[idx]
-        # FREE_2026: zoom remains whatever the player/wheel left it; no mode
-        # forces a hard range. Modes only bias preferred starting points softly.
+        # Every camera mode is reachable/escapable: the zoom is never pinned in
+        # a way that traps the wheel from cycling back out.
         if self.camera_mode == 1:
-            self.zoom = float(getattr(self, "zoom", 1.0)) * 0.85 + 0.8 * 0.15
+            self.zoom = max(0.6, min(1.0, float(getattr(self, "zoom", 1.0))))
         elif self.camera_mode == 2:
-            self.zoom = float(getattr(self, "zoom", 1.0)) * 1.05
+            self.zoom = max(0.5, min(1.4, float(getattr(self, "zoom", 1.0)) * 1.2))
         return self.camera_mode
 
-    def _target_world(self, angle, radius):
-        return float(radius) * math.cos(float(angle)), float(radius) * math.sin(float(angle))
-
-    def _player_distance(self, angle, radius):
-        x, z = self._target_world(angle, radius)
-        return math.hypot(x - float(self.player_x), z - float(self.player_z))
-
-    def interaction_hint(self):
-        """Human-readable interaction grant for the nearest actionable object."""
-        candidates=[]
-        for k,(a,r,v) in enumerate(getattr(self.resources,"pos",[]) or []):
-            if k not in getattr(self.resources,"taken",set()): candidates.append((self._player_distance(a,r), "HARVEST RESOURCE"))
-        for k,(a,r) in enumerate(getattr(self.waypoints,"pos",[]) or []):
-            if k not in getattr(self.waypoints,"hit",set()): candidates.append((self._player_distance(a,r), "FOLLOW WAYPOINT"))
-        if getattr(self,"home",None) is not None and self.home.ui_nearby(self):
-            hd=self.home.distance(self); candidates.append((hd,"CLAIM HOUSE" if not self.home.owned else "ENTER HOME FOR LEISURE"))
-        for o in getattr(self.world_events,"rare_objects",[]) or []:
-            candidates.append((math.hypot(float(o.get("x",0))-self.player_x,float(o.get("z",0))-self.player_z), "INSPECT " + str(o.get("kind","OBJECT")).upper()))
-        if not candidates: return ""
-        d,label=min(candidates,key=lambda q:q[0])
-        return f"RIGHT CLICK · {label} · {d:.1f}m" if d <= 4.0 else ""
-
-    def _apply_engine_attenuation(self):
-        """Playlist-compose attenuation toward each canonical engine's goal.
-
-        attenuation[engine] ∈ ℝ (free) scales how strongly that engine colors
-        scenograph motion / field. Boolean mask stays the gate; attenuation is
-        the continuous weight from playlist composition state.
-        """
-        att = getattr(self, "engine_attenuation", None) or {}
-        em = dict(getattr(self, "engine_mask", {}) or {})
-        # Publish continuous weights for the scenograph
-        weighted = {
-            "randomizer": bool(em.get("randomizer")) * float(att.get("randomizer", 1.0) or 0.0),
-            "phase_lock": bool(em.get("phase_lock")) * float(att.get("phase_lock", 1.0) or 0.0),
-            "goava": bool(em.get("goava")) * float(att.get("goava", 1.0) or 0.0),
-            "euclidean": bool(em.get("euclidean")) * float(att.get("euclidean", 1.0) or 0.0),
-            "seeded": bool(em.get("seeded")) * float(att.get("seeded", 1.0) or 0.0),
-        }
-        try:
-            self.scene._engine_mask = dict(em)
-            self.scene._engine_attenuation = weighted
-        except Exception:
-            pass
-        self._engine_attenuation_live = weighted
-
-    def set_engine_attenuation(self, name: str, value: float) -> None:
-        if not hasattr(self, "engine_attenuation") or not isinstance(self.engine_attenuation, dict):
-            self.engine_attenuation = {}
-        self.engine_attenuation[str(name)] = float(value)
-
-    def _resolve_solid_collisions(self, dt=1.0/30.0):
-        """Keep the player outside solid footprints and dezoom the camera if it
-        would clip through geometry (house, dense scenograph nodes).
-        """
-        # Home footprint (axis-aligned circle in XZ)
-        home = getattr(self, "home", None)
-        if home is not None:
-            hx = float(getattr(home, "x", 0.0))
-            hz = float(getattr(home, "z", 0.0))
-            solid_r = 2.2  # physical wall radius
-            dx = float(self.player_x) - hx
-            dz = float(self.player_z) - hz
-            dist = math.hypot(dx, dz)
-            if dist < solid_r and dist > 1e-9:
-                # Push player to the surface
-                nx, nz = dx / dist, dz / dist
-                self.player_x = hx + nx * solid_r
-                self.player_z = hz + nz * solid_r
-                # Kill inward velocity
-                vn = self.velocity_x * nx + self.velocity_z * nz
-                if vn < 0.0:
-                    self.velocity_x -= vn * nx
-                    self.velocity_z -= vn * nz
-            # Camera dezoom acceleration when looking into the solid
-            cam_dist = float(getattr(self, "zoom", 1.0) or 1.0)
-            # If player is near the house and zoomed in, push zoom out
-            if dist < solid_r + 3.0 and cam_dist < 1.15:
-                # Accelerating dezoom (not a hard clamp) — zoom grows toward safe
-                target = 1.25
-                accel = (target - cam_dist) * 6.0 * max(dt, 1e-4)
-                self.zoom = cam_dist + max(0.0, accel)
-        # Soft world bounds so the player cannot walk into void forever
-        bound = 48.0
-        for axis in ("player_x", "player_z"):
-            v = float(getattr(self, axis, 0.0))
-            if v > bound:
-                setattr(self, axis, bound)
-            elif v < -bound:
-                setattr(self, axis, -bound)
-
-    def interact(self):
-        """Interact with the nearest actionable world object."""
+    def activate(self):
+        """Click : primary — routes to the nearest target for the *primary focus*
+        of this world (sigils only when nexus; otherwise resources/waypoints/…)."""
         if self.hotseat["active"]:
             return "[HOT-SEAT] clicks are chess moves while the board is open."
         hits = []
         focus = getattr(self, "primary_focus", "explore")
-        reach = 0.55
-        # House interaction is isolated so a bad tag/event never freezes the game.
-        try:
-            if getattr(self, "home", None) is not None and self.home.nearby(self):
-                # Ensure the OS cursor is visible while the player deals with UI.
-                try:
-                    self._ui_cursor_wanted = True
-                except Exception:
-                    pass
-                result = self.home.interact(self)
-                try:
-                    self.send_chat("system", str(result))
-                except Exception:
-                    self.push_status(str(result))
-                return "home"
-        except Exception as _home_exc:
-            try:
-                self.push_status(f"[HOME] interaction failed: {_home_exc}")
-            except Exception:
-                pass
-            return "home-error"
+        # Prefer the focus type, then fall through to other present elements
         if focus == "sigils" and getattr(self.sigils, "count", 0) > 0:
-            best = None
-            for k, (a, r) in enumerate(self.sigils.pos):
-                if k in self.sigils.collected:
-                    continue
-                d = self._player_distance(a, r)
-                if d <= reach and (best is None or d < best[0]):
-                    best = (d, k, r)
-            if best is not None:
-                _, k, r = best
-                self.sigils.collected.add(k)
-                self.score += MEUM * r * max(1, self.combo) * self.difficulty_mult
-                self.sfx.trigger("chime", 1.0)
-                hits.append("sigil")
+            for _k, (_a, _r) in enumerate(self.sigils.pos):
+                if _k not in self.sigils.collected and self._near_angle(self.angle, _a, _r):
+                    self.sigils.collected.add(_k)
+                    self.score += MEUM * _r * max(1, self.combo) * self.difficulty_mult
+                    self.sfx.trigger("chime", 1.0)
+                    hits.append("sigil")
+                    break
         if not hits and getattr(self.resources, "count", 0) > 0:
-            best = None
-            for k, (a, r, v) in enumerate(self.resources.pos):
-                if k in self.resources.taken:
-                    continue
-                d = self._player_distance(a, r)
-                if d <= reach and (best is None or d < best[0]):
-                    best = (d, k, v)
-            if best is not None:
-                _, k, v = best
-                self.resources.taken.add(k)
-                self.score += 1.4 * MEUM * v * self.difficulty_mult
-                self.sfx.trigger("click", 0.8)
-                hits.append("resource")
-                try: self.world_events.player_action(self, "harvest")
-                except Exception: pass
+            for _k, (_a, _r, _v) in enumerate(self.resources.pos):
+                if _k not in self.resources.taken and self._near_angle(self.angle, _a, _r):
+                    self.resources.taken.add(_k)
+                    self.score += 1.4 * MEUM * _v * self.difficulty_mult
+                    self.sfx.trigger("click", 0.8)
+                    hits.append("resource")
+                    break
         if not hits and getattr(self.waypoints, "count", 0) > 0:
-            best = min((self._player_distance(a, r), a) for a, r in self.waypoints.pos) if self.waypoints.pos else None
-            if best and best[0] <= reach and self.waypoints.advance(best[1]):
+            if self.waypoints.advance(self.angle):
                 self.score += 2.0 * MEUM * self.difficulty_mult
                 self.sfx.trigger("chime", 0.7)
                 hits.append("waypoint")
+        if not hits and getattr(self.sigils, "count", 0) > 0 and focus != "sigils":
+            for _k, (_a, _r) in enumerate(self.sigils.pos):
+                if _k not in self.sigils.collected and self._near_angle(self.angle, _a, _r):
+                    self.sigils.collected.add(_k)
+                    self.score += MEUM * _r * self.difficulty_mult
+                    hits.append("sigil")
+                    break
         self.send_chat("system", "activate" + (f": {'+'.join(hits)}" if hits else " (nothing within reach)"))
-        try: self.world_events.player_action(self, "activate")
-        except Exception: pass
         self.micro.drive(self.t)
         return f"activate {'+'.join(hits) if hits else 'miss'}"
-
-    def activate(self):
-        """Compatibility alias: activation now means right-click interaction."""
-        return self.interact()
-
-    def fire_tool(self):
-        """Left-click creative action: deterministic live event using the selected tool."""
-        tools = ("pulse", "meteor", "rift", "aurora", "wake", "hunt")
-        self.selected_tool = tools[int(getattr(self, "tool_index", 0)) % len(tools)]
-        t = float(getattr(self, "t", 0.0)); w = int(t * 8.0)
-        # Create an explicit player-caused event without replacing the autonomous event graph.
-        self.world_events.player_action(self, "tool:" + self.selected_tool)
-        if self.selected_tool == "meteor":
-            self.meteors.impacts.append({'window':w,'x':float(self.player_x)+8.0*math.cos(self.camera_yaw),
-                'z':float(self.player_z)+8.0*math.sin(self.camera_yaw),'age':0.0,'life':5.5,
-                'power':0.9,'radius':1.6})
-        else:
-            self.world_events._spawn_rare(self, next(d for d in self.world_events.DEFINITIONS if d.name == {
-                'pulse':'aurora_shift','rift':'rift_opening','aurora':'aurora_shift','wake':'ancient_wake','hunt':'wild_hunt'
-            }.get(self.selected_tool,'aurora')), w)
-        a = getattr(self, "actions", None).by_id(self.selected_tool) if getattr(self, "actions", None) else None
-        strength = float(a.get("magnitude", 1.0)) if a else 1.0
-        self.sfx.trigger("whoosh" if self.selected_tool in ("meteor","rift") else "chime", 0.45 + 0.35 * min(2.0, strength))
-        self.push_status(f"[TOOL] {self.selected_tool.upper()} created a live world event")
-        return self.selected_tool
-
-    def equip_quick_slot(self, slot):
-        try: i=max(1,min(9,int(slot)))-1
-        except Exception: return None
-        iid=self.quick_slots[i]
-        if iid is None:
-            ids=[k for k,v in self.items.inventory.items() if int(v)>0]
-            iid=ids[i] if i<len(ids) else None
-            self.quick_slots[i]=iid
-        if iid and self.items.equip(iid):
-            d=next((x for x in self.items.defs if x["id"]==iid),None)
-            name=d["name"] if d else iid; self.push_status(f"EQUIP {i+1}: {name}"); return name
-        self.push_status(f"EQUIP {i+1}: empty"); return None
-    def interaction_items(self):
-        # Slot 0 is a real inventory state: explicitly selecting it means
-        # nothing is equipped. The same 0 dialog still exposes interactions,
-        # tools, and event functions below it.
-        items=[{"kind":"inventory","id":"__none__","label":"INVENTORY · NOTHING EQUIPPED"}]
-        for a in getattr(self, "actions", ActionCatalog(self.id.get("seed",0))).actions:
-            kind = "interaction" if a["id"] in ("interact","harvest","survey","quest","inspect") else "tool"
-            items.append({"kind":kind,"id":a["id"],"label":f"{a['name']} · {a['magnitude']:.2f} · {a['sound']['freq']:.0f}Hz"})
-        items += [{"kind":"event","id":d.name,"label":f"EVENT · {d.name.upper()} · {_display_numeric_audio(self.id.get('seed',0), 'event:'+d.name, (getattr(d,'weight',0),getattr(d,'cooldown',0)))}"} for d in getattr(self.world_events,"DEFINITIONS",())]
-        return items
-    def select_zero_item(self,index):
-        items=self.interaction_items()
-        if not items: return None
-        idx=int(index)%len(items); self.selection_index=idx; item=items[idx]
-        if item["kind"]=="inventory" and item["id"]=="__none__":
-            try:
-                self.items.equipped = None
-            except Exception:
-                pass
-            self.push_status("SLOT 0: NOTHING EQUIPPED")
-            return item
-        if item["kind"]=="tool":
-            tools=("pulse","meteor","rift","aurora","wake","hunt")
-            if item["id"] in tools: self.tool_index=tools.index(item["id"]); self.selected_tool=item["id"]
-        self.push_status(f"SELECT: {item['label']} · RIGHT CLICK interact / LEFT CLICK create")
-        return item
-    def zero_menu_text(self):
-        return "\n".join(f"{i}: {x['label']}" for i,x in enumerate(self.interaction_items()))
-
-    def refine_starter_supplies(self):
-        target,detail=self.items.refine_low_level()
-        if target is None:
-            self.push_status(f"[CRAFT] refinement unavailable — {detail}"); return detail
-        consumed=", ".join(f"{iid}×{qty}" for iid,qty in detail)
-        self.tags.add("refining"); self.score += 3.0*getattr(self,"difficulty_mult",1.0)
-        self.push_status(f"[CRAFT] consumed {consumed} → {target['name']} ×1")
-        return f"CRAFTED {target['name']} ×1 from {consumed}"
-
-    def cycle_tool(self, direction=1):
-        tools=("pulse","meteor","rift","aurora","wake","hunt")
-        self.tool_index=(int(getattr(self,"tool_index",0))+int(direction))%len(tools)
-        self.selected_tool=tools[self.tool_index]
-        self.push_status(f"TOOL: {self.selected_tool.upper()} · LEFT CLICK creates")
-        return self.selected_tool
 
     def _near_angle(self, angle, target_a, radius):
         d = abs((float(target_a) - angle + math.pi) % math.tau - math.pi)
@@ -4573,10 +4539,7 @@ class Game:
         """Execute a named control action — best-fit mapping onto live systems."""
         a = str(action or "")
         out = None
-        if a == "fly_up":
-            self.perspective_move(dy=1.0)
-            out = "fly up"
-        elif a == "move_forward":
+        if a == "move_forward":
             self.perspective_move(dz=0.6)
         elif a == "move_back":
             self.perspective_move(dz=-0.6)
@@ -4607,32 +4570,12 @@ class Game:
             out = "F1 help — see HOW_TO_PLAY / /help  ·  ESC status menu  ·  /status readout"
             if panel is not None and hasattr(panel, "_how"):
                 panel._how()
-        elif a == "host_mode":
-            try:
-                self.resync_net(host_mode=True, port=int(getattr(self, "port", 0) or 0))
-                out = "HOST mode active — authoritative world"
-            except Exception as e:
-                out = f"host mode failed: {e}"
-        elif a == "client_mode":
-            try:
-                addr = str(getattr(self, "connect", "") or "127.0.0.1:" + str(int(getattr(self, "port", 27015) or 27015)))
-                self.resync_net(host_mode=False, port=int(getattr(self, "port", 27015) or 27015), connect=addr)
-                out = f"CLIENT mode active — {addr}"
-            except Exception as e:
-                out = f"client mode failed: {e}"
         elif a == "mute":
             self.sfx.trigger("click", 0.4)
             out = "mute/sfx tick"
         elif a == "sprint":
             self.perspective_move(dz=1.0)
             out = "sprint"
-        elif a in ("closet", "journal", "skills", "server", "gameplay"):
-            labels={"closet":"CLOSET","journal":"JOURNAL","skills":"SKILLS","server":"SERVER","gameplay":"GAMEPLAY"}
-            out=f"open {labels[a]} pane"
-            if panel is not None and hasattr(panel,"show_tab"): panel.show_tab(labels[a])
-        elif a == "crafting":
-            out="open CRAFTING pane"
-            if panel is not None and hasattr(panel,"show_tab"): panel.show_tab("CRAFTING")
         elif a == "inventory":
             out = f"inv {len(self.items.inventory)} coins {self.purse.coins}"
         elif a == "store":
@@ -4797,6 +4740,12 @@ class Game:
             entropy = float(getattr(self.music, "_entropy", 0.5) or 0.5)
         except Exception:
             pass
+        an = getattr(self, "music_analog", None)          # MUSIC_ANALOGY_R7: the heard music opens the gates
+        if an:
+            m = self._music_sync_amount()
+            energy = (1.0 - m) * energy + m * float(an.get("energy", energy))
+            phase = (1.0 - m) * phase + m * math.tau * float(an.get("phase", 0.0))
+            entropy = (1.0 - m) * entropy + m * (1.0 - float(an.get("order", 1.0 - entropy)))
         return dict(
             region_name=reg_name,
             region_tier=int(reg_tier or 0),
@@ -4877,6 +4826,20 @@ class Game:
                 goava_active=goava,
                 software_kind=sk,
             )
+            # Keep the live synthesis trace attached to the frame-side field.
+            # This is a time-varying feature payload, not an identity hash.
+            trace = dict(getattr(self.music, "last_cross_media", {}) or {})
+            self._xcorr_snap["cross_media"] = trace
+            field = self._xcorr_snap.get("field") or {}
+            field["goava_coupling"] = float(trace.get("mutual_coupling", 0.0) or 0.0)
+            field["composition_coupling"] = float(trace.get("composition_coupling", 0.0) or 0.0)
+            field["audio_energy"] = float(trace.get("energy", 0.0) or 0.0)
+            self._xcorr_snap["field"] = field
+            # GOAVA's coupled spectral field changes the visual hue continuously
+            # while leaving game identity/seed stable.
+            self._xcorr_snap["hue"] = (float(self._xcorr_snap.get("hue", 0.0)) +
+                18.0 * float(trace.get("mutual_coupling", 0.0) or 0.0) *
+                math.sin(float(trace.get("phase", 0.0) or 0.0) * math.tau)) % 360.0
             # Push visual bias into the scenograph so singular scenarios
             # are visible as geometry/color, not only as status text.
             if hasattr(self, "scene") and self.scene is not None:
@@ -4901,7 +4864,19 @@ class Game:
         field = snap.get("field") or {}
         # Sequential numeric inputs: seed + composition fingerprint residues
         # stand in when a live host seed list is unavailable in the package.
+        try:
+            _sc = seed_script_channels((self.meta or {}).get("seed_script", ""), float(getattr(self, "t", 0.0) or 0.0))
+        except Exception:
+            _sc = {"x": 0.0, "y": 0.0, "z": 0.0, "scalar": 0.0}
+        try:
+            _gsc = composition_script_channels(float(getattr(self, "t", 0.0) or 0.0), 0)
+        except Exception:
+            _gsc = {}
         seq = [
+            float(_sc.get("x", 0.0)) + 0.15*float(_gsc.get("x", 0.0) or 0.0),
+            float(_sc.get("y", 0.0)) + 0.15*float(_gsc.get("y", 0.0) or 0.0),
+            float(_sc.get("z", 0.0)) + 0.15*float(_gsc.get("z", 0.0) or 0.0),
+            float(_sc.get("scalar", 0.0)) + 0.25*float(_gsc.get("scalar", _gsc.get("wave", 0.0)) or 0.0),
             float(self.id.get("seed", 0.0) or 0.0),
             float(int(str(self.id.get("composition_fingerprint", "0") or "0")[:8], 16) % 10000)
             if str(self.id.get("composition_fingerprint", "") or "").isalnum() else 0.0,
@@ -4923,7 +4898,30 @@ class Game:
             software_kind=str(self.id.get("software_kind") or "videogame"),
             sequential_nums=seq,
             engine_mask=dict(getattr(self, "engine_mask", {}) or {}),
+            seed_script=str((self.meta or {}).get("seed_script", "") or ""),
         )
+        # GROOVEBOX_R23R_MULTIDIM_SCENE_20261103: the composition's multidimensional worlds in the game —
+        # drawn into the frame and exposed as entities (platforms / bouncer / wind / pillars / portals /
+        # pulse) for game logic. Exact at the game's time t (certified orbits, no simulation drift).
+        try:
+            _mdp = (self.meta or {}).get("multidim") or []
+            if _mdp:
+                import multidim_scene as _mds
+                import numpy as np
+                _t = float(getattr(self, "t", 0.0) or 0.0)
+                _clk = (self.meta or {}).get("multidim_clock") or [48000.0, None]
+                _sts = [_mds.state(m.get("params") or {}, m.get("seed", 0), m.get("slot", 0), _t,
+                                   sr=float(_clk[0] or 48000.0), row_dur=_clk[1]) for m in _mdp[:4]]
+                _op = float((self.meta or {}).get("multidim_opacity", 0.4) or 0.0)
+                if _op > 0.0 and frame is not None:
+                    _f = np.asarray(frame, dtype=np.float32)
+                    _scale = 255.0 if float(np.max(_f)) <= 1.0 + 1e-12 else 1.0
+                    _img = _f * _scale
+                    _mds.render_layer(_img, _sts[:2], _t, opacity=_op)
+                    frame = (_img / _scale).astype(_f.dtype)
+                self.multidim_entities = _mds.entities(_sts, _t)
+        except Exception as _mds_exc:
+            self._multidim_error = str(_mds_exc)
         self._last_frame = frame
         return frame
 
@@ -4993,7 +4991,7 @@ class Game:
 
     def _fire_invites(self):
         for e in self.invites:
-            if not e.get("fired") and self.t >= float(e.get("t", 1e9)):
+            if not e.get("fired") and self.t >= float(e.get("t", math.inf)):
                 e["fired"] = True
                 self.push_status(str(e.get("text", "")))
 
@@ -5053,6 +5051,16 @@ class Game:
         parts = line.split(None, 1)
         head = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
+        if head == "/music":
+            an = dict(getattr(self, "music_analog", None) or {})
+            try:
+                import audio_features as _af
+                for line in _af.describe_analogy(self.id.get("seed", 0)):
+                    self.push_status("  " + line)
+            except Exception:
+                pass
+            self.push_status("[MUSIC] now: " + "  ".join("%s=%.2f" % (k, float(v)) for k, v in an.items() if k != "hue"))
+            return True
         if head in ("/arcade", "/mini"):
             self.push_status("arcade cabinet: /snake  /mario  /race  /slots  /poker")
             return True
@@ -5131,16 +5139,27 @@ class Game:
         yaw0 = float(base.get("yaw_deg", 0.0))
         pit0 = float(base.get("pitch_deg", 0.0))
         if bool(getattr(self, "free_play", False)):
-            # Open-world camera is fully player-authored; do not rewrite the
-            # deterministic view with autonomous drift or audio modulation.
+            # Camera-perpendicular-to-gravity contract: the view plane is tangent
+            # to the local gravitational field; roll is derived, never arbitrary.
+            try:
+                _r,_u,_f=self.planetary.local_frame()
+                self.visual_view = {**base, "gravity_up": _u, "gravity_right": _r,
+                                    "gravity_forward": _f, "physics_mode":"planetary_gravity"}
+            except Exception: pass
+            # No autonomous orbit/roll/FOV breathing in a sandbox.
+            yaw = yaw0 + math.degrees(float(getattr(self, "steer", 0.0) or 0.0)) * 0.35
+            pitch = pit0 + math.degrees(float(getattr(self, "pitch", 0.0) or 0.0))
+            self.visual_view = {**base, "yaw_deg": yaw, "pitch_deg": pitch,
+                                "roll_deg": 0.0,
+                                "distance": max(0.55, min(1.45, float(base.get("distance", 1.0) or 1.0))),
+                                "fov_deg": max(36.0, min(62.0, float(base.get("fov_deg", 48.0) or 48.0)))}
             return
         try:
             seed = float(self.id.get("seed", 0) or 0)
         except Exception:
             seed = 0.0
         t = float(getattr(self, "t", 0.0))
-        # FREE_2026: audio_rms influence unrestricted.
-        e = float(audio_rms)
+        e = float(max(0.0, min(1.5, audio_rms)))
         bpm = float(BPM) if BPM else 120.0
         beat = t * (bpm / 60.0)
         bar8 = beat / 32.0
@@ -5151,79 +5170,81 @@ class Game:
         roll = math.degrees(0.015 * vg_sin(t * 0.055 * MEUM_INV + s1))
         dist = float(base.get("distance", 1.0) or 1.0) * (1.0 - 0.12 * e + 0.06 * vg_sin(t * 0.07 * MEUM + s1))
         fov = float(base.get("fov_deg", 48.0) or 48.0) + 4.0 * e * vg_sin(t * 0.11 + s2)
-        # FREE_2026: distance and FOV are continuous unrestricted camera state.
         self.visual_view = {**base, "yaw_deg": float(yaw), "pitch_deg": float(pitch),
-                            "roll_deg": float(roll), "distance": float(dist),
-                            "fov_deg": float(fov)}
+                            "roll_deg": float(roll), "distance": max(0.55, min(1.45, dist)),
+                            "fov_deg": max(36.0, min(62.0, fov))}
 
-    def start_audio(self):
-        if not HAS_AUDIO or self.audio_stream is not None:
-            return bool(self.audio_stream is not None)
+    # -- MUSIC_ANALOGY_R7 ------------------------------------------------------------------
+    # The game reads the composition it ships with through audio_features (the same measured
+    # features and the same seeded analogy the video uses): loudness -> energy, attacks -> pulse,
+    # beat clock -> gate phase, brightness -> altitude, pitched/noisy -> order/entropy, bass ->
+    # weight, treble -> sparkle, pitch class -> one of 12 seeded elements. Without a composition
+    # track it measures its own MusicBed (running level + attack), so the analogy always holds.
+    def set_music_track(self, track, clock=None):
+        self._music_track = track
+        self._music_clock = clock
         try:
-            game=self
-            def callback(outdata, frames, time_info, status):
-                try:
-                    with game.audio_lock:
-                        vals=[game.audio_music.step(1.0/22050.0) for _ in range(frames)]
-                        sfx=game.sfx.mix(frames)
-                    import numpy as np
-                    arr=np.asarray(vals, dtype=np.float32)+np.asarray(sfx, dtype=np.float32)
-                    arr=np.clip(arr*0.55, -1.0, 1.0)
-                    outdata[:,0]=arr
-                    if outdata.shape[1]>1: outdata[:,1]=arr
-                except Exception:
-                    outdata.fill(0)
-            self.audio_stream=sd.OutputStream(samplerate=22050, channels=2, dtype="float32", callback=callback, blocksize=256)
-            self.audio_stream.start()
-            return True
+            import audio_features as _af
+            self.push_status("[MUSIC] the composition drives this world - the seed's analogy:")
+            for line in _af.describe_analogy(self.id.get("seed", 0)):
+                self.push_status("  " + line)
         except Exception:
-            self.audio_stream=None
-            self.audio_enabled=False
-            return False
+            pass
 
-    def stop_audio(self):
-        st=self.audio_stream
-        self.audio_stream=None
-        if st is not None:
-            try: st.stop()
-            except Exception: pass
-            try: st.close()
-            except Exception: pass
+    def _music_sync_amount(self):
+        try:
+            import game_playability as _gpl
+            return max(0.0, min(1.0, float(_gpl.SETTINGS.get("music_sync", 0.8))))
+        except Exception:
+            return 0.8
+
+    def _music_drive(self, sample, dt=1 / 30):
+        a = abs(float(sample or 0.0))
+        m = self._music_sync_amount()
+        # running level / attack of whatever is audible (MusicBed fallback; also blends with the track)
+        lvl = float(getattr(self, "_mus_level", 0.0) or 0.0)
+        lvl += (a - lvl) * min(1.0, dt * 8.0)
+        self._mus_level = lvl
+        f = None
+        track = getattr(self, "_music_track", None)
+        if track is not None:
+            try:
+                clk = getattr(self, "_music_clock", None)
+                t = float(clk()) if callable(clk) else float(getattr(self, "t", 0.0) or 0.0)
+                f = track.at(t)
+            except Exception:
+                f = None
+        if f is None:
+            prev = float(getattr(self, "_mus_prev", 0.0) or 0.0)
+            self._mus_prev = lvl
+            f = {"rms": lvl, "onset": max(0.0, min(1.0, (lvl - prev) * 12.0)), "beat_phase": (float(getattr(self, "t", 0.0)) * (float(BPM or 120.0) / 60.0)) % 1.0}
+        try:
+            import audio_features as _af
+            prof = getattr(self, "_analogy_profile", None)
+            if prof is None:
+                prof = self._analogy_profile = _af.analogy_profile(self.id.get("seed", 0))
+            an = _af.analogy(f, profile=prof)
+        except Exception:
+            an = {"energy": min(1.0, 4.0 * lvl), "pulse": 0.0, "phase": 0.0}
+        last_phase = float(getattr(self, "_mus_last_phase", 0.0) or 0.0)
+        self._mus_last_phase = float(an.get("phase", 0.0))
+        if self._mus_last_phase < last_phase - 0.5 or an.get("pulse", 0.0) > 0.45:      # a beat / attack
+            self._live_pulse = min(1.0, max(float(getattr(self, "_live_pulse", 0.0) or 0.0), m * float(an.get("pulse", 0.0)) + 0.25 * m))
+        self.music_analog = an
+        return (1.0 - m) * a + m * float(an.get("energy", 0.0))
 
     def tick(self, dt=1/30):
-        # Simulation time is the only temporal input to seed expression.  This
-        # preserves replayability: same seed + same input timeline = same world.
-        self.temporal_seed.update(float(getattr(self, "t", 0.0)))
+        # GAME_BUDGET_20261107: cap a single tick so a heavy frame cannot
+        # freeze the host. The world still advances; it just yields.
+        t0 = time.monotonic()
+        # GAME_SYNC_20261107: decay the live pulse from keys/pattern.
+        self._live_pulse = float(getattr(self, "_live_pulse", 0.0) or 0.0) * 0.85
         sample = self.music.step(dt)
-        try:
-            seq_snapshot = self.sequence_control.update(self.scene.beat)
-            self.sequence_step = int(seq_snapshot["step"])
-            self.sequence_phase = float(seq_snapshot["phase"])
-            self.sequence_motion_factor = float(seq_snapshot["motion"])
-            self.sequence_vibration_factor = float(seq_snapshot["vibration"])
-        except Exception:
-            self.sequence_step = int(getattr(self, "sequence_step", 0))
-            self.sequence_motion_factor = float(getattr(self, "sequence_motion_factor", 1.0))
-            self.sequence_vibration_factor = float(getattr(self, "sequence_vibration_factor", 0.5))
+        _ar = self._music_drive(sample, dt)      # MUSIC_ANALOGY_R7: what the music is doing, as world energy
 
-        layers = self.scene.tick(dt, audio_rms=abs(sample))
+        layers = self.scene.tick(dt, audio_rms=_ar)
         try:
-            self.meteors.tick(self, dt, audio_rms=abs(sample))
-            self.world_events.tick(self, dt, rms=abs(sample))
-            self.critical.tick(self, dt, rms=abs(sample))
-        except Exception:
-            pass
-        try:
-            # Keep the procedural world/audio layer alive even when the window is occluded.
-            self._presentation_phase = float(getattr(self, "_presentation_phase", 0.0)) + dt
-        except Exception:
-            pass
-        try:
-            self.fn.tick(self.t, audio_rms=abs(sample))
-        except Exception:
-            pass
-        try:
-            self.npc_activity.tick(self, dt)
+            self.fn.tick(self.t, audio_rms=_ar)
         except Exception:
             pass
         self._drain_net()
@@ -5231,173 +5252,100 @@ class Game:
         # music and scenograph keep breathing so the field stays audible/visible.
         if getattr(self, "menu_open", False):
             try:
-                self._refresh_activities(audio_rms=abs(sample))
+                self._refresh_activities(audio_rms=_ar)
             except Exception:
                 pass
             return sample
+        # R32.6: player motion is applied BEFORE the frame-budget early return. It used to sit after
+        # it, so on any frame over 12 ms (busy machine, first frames) WASD was consumed and dropped.
+        _mv = dict(self.move)
         self._consume_inputs(dt)
-        try:
-            if abs(float(self.move.get("dx",0))) + abs(float(self.move.get("dz",0))) > 1e-6:
-                self.world_events.player_action(self, "move")
-        except Exception:
-            pass
-        # Open-world gameplay owns the camera. Classification/mood may influence
-        # event probabilities, but never inject camera motion while the player is driving.
-        if str(self.id.get("topology") or "") not in ("open_world", "sandbox"):
-            self._update_cinematic_camera(dt, abs(sample))
+        if self.authoritative and not self.hotseat["active"]:
+            try:
+                _right, _up, _forward = self.planetary.local_frame()
+                _th = _vadd(_vmul(_right, float(_mv["dx"])), _vadd(_vmul(_forward, float(_mv["dz"])), _vmul(_up, float(_mv["dy"]))))
+                if _vlen(_th) != 0.0:
+                    self.planetary.step(dt, _th)
+                    self.angle = math.atan2(self.planetary.pos[2], self.planetary.pos[0]) % math.tau
+                # walking position on the local map follows the same input (heading = steer)
+                _h = float(getattr(self, "steer", 0.0)) * math.pi
+                _sp = 0.9 * dt
+                self.player_x = float(getattr(self, "player_x", 0.0)) + _sp * (math.sin(_h) * _mv["dz"] + math.cos(_h) * _mv["dx"])
+                self.player_z = float(getattr(self, "player_z", 0.0)) + _sp * (math.cos(_h) * _mv["dz"] - math.sin(_h) * _mv["dx"])
+                self._r32_moved_this_tick = True
+            except Exception:
+                self._r32_moved_this_tick = False
+        self._update_cinematic_camera(dt, _ar)
         self._fire_invites()
         self._tick_arcade(dt)
-        # FREE-ROAM CONTRACT: movement is always local/player-authored, including
-        # network clients.  Authority controls shared-world simulation, not whether
-        # the local player can walk.
-        if not self.hotseat["active"]:
-            # PLAYER-CONTROL CONTRACT: position changes ONLY from WASD / Space /
-            # Ctrl input. Sequence motion may scale *responsiveness* of intentional
-            # input, never invent velocity when the player is idle.
-            move_speed = 3.2 + 0.6 * float(getattr(self, "difficulty_mult", 1.0))
-            _dx = float(self.move.get("dx", 0.0) or 0.0)
-            _dz = float(self.move.get("dz", 0.0) or 0.0)
-            _dy = float(self.move.get("dy", 0.0) or 0.0)
-            if not (math.isfinite(_dx) and math.isfinite(_dz) and math.isfinite(_dy)):
-                _dx = _dz = _dy = 0.0
-            _yaw = float(getattr(self, "camera_yaw", self.steer))
-            _mag = math.hypot(_dx, _dz)
-            if _mag > 1.0:
-                _dx /= _mag; _dz /= _mag
-            _fx, _fz = math.sin(_yaw), math.cos(_yaw)
-            _rx, _rz = math.cos(_yaw), -math.sin(_yaw)
-            target_vx = (_dx * _rx + _dz * _fx) * move_speed
-            target_vz = (_dx * _rz + _dz * _fz) * move_speed
-            target_vy = _dy * float(getattr(self, "fly_speed", 3.8)) if bool(getattr(self, "fly_enabled", True)) else 0.0
-            # Gravity only while airborne and not holding lift/descend.
-            if abs(_dy) < 1e-9 and float(getattr(self, "player_y", 0.0)) > float(getattr(self, "physics_ground_y", 0.0)) + 1e-4:
-                target_vy += float(getattr(self, "physics_gravity", -2.8)) * 0.15
-            # Fast response when keys held; strong damping when idle so the
-            # player never drifts from residual velocity or sequence factors.
-            holding = (abs(_dx) + abs(_dz) + abs(_dy)) > 1e-9
-            if holding:
-                response = min(1.0, dt * 14.0)
-            else:
-                response = min(1.0, dt * 18.0)  # hard stop when keys released
-            if dt <= 0.0:
-                dt = 1.0 / 60.0
-            self.acceleration_x = (target_vx - self.velocity_x) * response / dt
-            self.acceleration_y = (target_vy - self.velocity_y) * response / dt
-            self.acceleration_z = (target_vz - self.velocity_z) * response / dt
-            self.velocity_x += self.acceleration_x * dt
-            self.velocity_y += self.acceleration_y * dt
-            self.velocity_z += self.acceleration_z * dt
-            if not holding:
-                # Snap residual planar velocity so the avatar never "walks itself".
-                self.velocity_x *= max(0.0, 1.0 - dt * 20.0)
-                self.velocity_z *= max(0.0, 1.0 - dt * 20.0)
-                if abs(self.velocity_x) < 1e-4: self.velocity_x = 0.0
-                if abs(self.velocity_z) < 1e-4: self.velocity_z = 0.0
-            speed = math.hypot(self.velocity_x, self.velocity_z)
-            vmax = float(getattr(self, "physics_max_speed", 9.0))
-            if speed > vmax and speed > 1e-9:
-                scale = vmax / speed
-                self.velocity_x *= scale; self.velocity_z *= scale
-            self.player_x += self.velocity_x * dt
-            self.player_y += self.velocity_y * dt
-            self.player_z += self.velocity_z * dt
-            # Simple solid collision: keep player outside the home footprint
-            # and push the camera out (dezoom) if it would clip the house.
-            try:
-                self._resolve_solid_collisions(dt)
-            except Exception:
-                pass
-            # Chunk stream (async): refresh visible LOD set around the player
-            try:
-                if getattr(self, "chunks", None) is not None:
-                    self._visible_chunks = self.chunks.request_around(
-                        float(self.player_x), float(self.player_z)
-                    )
-            except Exception:
-                self._visible_chunks = []
-            # Apply playlist→engine attenuation onto scenograph mask
-            try:
-                self._apply_engine_attenuation()
-            except Exception:
-                pass
-            if self.player_y < self.physics_ground_y:
-                self.player_y = self.physics_ground_y
-                if self.velocity_y < 0.0: self.velocity_y = 0.0
-                # IMPORTANT: player position is Cartesian. Never overwrite it
-                # into the legacy radial ``angle`` field; doing so turns walking
-                # around the origin into apparent sigil rotation.
-                if abs(_dx) + abs(_dz) > 1e-9:
-                    # Compatibility angle changes only because the player moved.
-                    # It is never used as the player's physical position.
-                    self.angle = (float(self.angle) + math.hypot(_dx, _dz) * dt * 1.5) % math.tau
-            # THREE-PATHWAY: procedural-on-demand — rare functions are only
-            # computed/rendered when the perspective arrives (spatial
-            # activation) or via /tp /lore /gen.
-            entered = self.loom.pulse(self.angle, reach=0.30)
-            for _r in entered:
-                self.sfx.trigger("chime", 0.6)
-                self.push_status(
-                    f"[LOOM] region '{_r['name']}' materialized on arrival — computed on demand")
-            # Region context follows the player continuously, but never
-            # controls position.  Sandbox edits live in this region state.
-            ridx = self._region_index_at(self.angle)
-            if ridx is not None:
-                r = self.loom.regions[ridx]
-                self._current_region = (r["name"], r["tier"])
-                rst = self._ensure_region_state(ridx)
-                if self._last_region_index != ridx:
-                    rst["visits"] += 1
-                    self._last_region_index = ridx
-                    self.push_status(f"[REGION] {r['name']} — free roam")
-                    # Free-play milestone (NOT a win condition): visiting
-                    # distinct regions is the natural substitute for the
-                    # old "clear the sigils" dopamine loop. Soft score only.
-                    if bool(getattr(self, "free_play", False)) and rst["visits"] == 1:
-                        self.score += 5.0 * MEUM
-                        self.tags.add("explorer")
-                        visited = sum(
-                            1 for st in (getattr(self, "region_state", {}) or {}).values()
-                            if int(st.get("visits", 0) or 0) > 0
-                        )
-                        self.push_status(
-                            f"[EXPLORE] first visit to '{r['name']}' "
-                            f"({visited} regions touched — still no forced objective)"
-                        )
-            # Inertia/friction persists briefly after key release, then settles.
-            if abs(_dx) + abs(_dy) + abs(_dz) <= 1e-9:
-                damp = math.exp(-float(getattr(self, "physics_drag", 5.5)) * dt)
-                self.acceleration_x = -self.velocity_x * float(getattr(self, "physics_drag", 5.5))
-                self.acceleration_z = -self.velocity_z * float(getattr(self, "physics_drag", 5.5))
-                self.velocity_x *= damp
-                self.velocity_z *= damp
-                self.velocity_y *= math.exp(-2.2 * dt)
-                self.player_x += self.velocity_x * dt
-                self.player_y += self.velocity_y * dt
-                self.player_z += self.velocity_z * dt
-                if self.player_y < self.physics_ground_y:
-                    self.player_y = self.physics_ground_y
-                    if self.velocity_y < 0.0: self.velocity_y = 0.0
-            speed_now = math.hypot(float(getattr(self, "velocity_x", 0.0)), float(getattr(self, "velocity_z", 0.0)))
-            self.physics_impulse = min(1.0, speed_now / max(0.001, float(getattr(self, "physics_max_speed", 7.5))))
-            self.physics_history.append({
-                "t": float(self.t), "x": float(self.player_x), "z": float(self.player_z),
-                "vx": float(self.velocity_x), "vz": float(self.velocity_z),
-                "speed": float(speed_now), "ax": float(self.acceleration_x), "az": float(self.acceleration_z),
-                "step": int(getattr(self, "sequence_step", 0)),
-                "motion": float(getattr(self, "sequence_motion_factor", 1.0)),
-                "vibration": float(getattr(self, "sequence_vibration_factor", 0.5))
-            })
-            if len(self.physics_history) > int(getattr(self, "physics_history_max", 180)):
-                del self.physics_history[:-int(self.physics_history_max)]
-            _micro = self.micro.drive(self.t)
-            if _micro:
-                try:
-                    self.music.dj = max(0.0, min(1.0, self.music.dj + _micro[0] * 0.05))
-                except Exception:
-                    pass
+        # GAME_BUDGET_20261107: if this tick already used its budget, skip
+        # the remaining non-essential work so the host stays responsive.
+        if time.monotonic() - t0 > 0.012:
+            return sample
+        if self.authoritative:
+            # FREE-ROAM CONTRACT: movement is player-authored only.  Never
+            # auto-advance the player's world position/orbit; that old behavior
+            # made sigils feel like spinning cages and violated sandbox play.
+            if not self.hotseat["active"]:
+                # PLAYER-MOTION CONTRACT: never synthesize forward/orbit motion.
+                # The previous default advanced ``angle`` every tick, which made
+                # every world feel like a conveyor belt toward its collectibles
+                # (especially sigils).  Position changes now come only from the
+                # player's steer/movement input.
+                # PLANETARY_FLIGHT: movement is now real 3-D flight under gravity.
+                # Input is interpreted in the instantaneous gravity-relative camera
+                # frame, so pitch/yaw never silently fight the local down vector.
+                _right,_up,_forward = self.planetary.local_frame()
+                _th = _vadd(_vmul(_right,float(self.move["dx"])),
+                            _vadd(_vmul(_forward,float(self.move["dz"])),_vmul(_up,float(self.move["dy"]))))
+                _player_motion = (float(self.steer) != 0.0 or _vlen(_th) != 0.0) and not getattr(self, "_r32_moved_this_tick", False)
+                if _player_motion:
+                    self.planetary.step(dt,_th)
+                    # Legacy angle remains a compatibility signal, but only
+                    # authored motion may change it in free-roam mode.
+                    self.angle = math.atan2(self.planetary.pos[2],self.planetary.pos[0]) % math.tau
+                # THREE-PATHWAY: procedural-on-demand — rare functions are only
+                # computed/rendered when the perspective arrives (spatial
+                # activation) or via /tp /lore /gen.
+                entered = self.loom.pulse(self.angle, reach=0.30)
+                for _r in entered:
+                    self.sfx.trigger("chime", 0.6)
+                    self.push_status(
+                        f"[LOOM] region '{_r['name']}' materialized on arrival — computed on demand")
+                # Region context follows the player continuously, but never
+                # controls position.  Sandbox edits live in this region state.
+                ridx = self._region_index_at(self.angle)
+                if ridx is not None:
+                    r = self.loom.regions[ridx]
+                    self._current_region = (r["name"], r["tier"])
+                    rst = self._ensure_region_state(ridx)
+                    if self._last_region_index != ridx:
+                        rst["visits"] += 1
+                        self._last_region_index = ridx
+                        self.push_status(f"[REGION] {r['name']} — free roam")
+                        # Free-play milestone (NOT a win condition): visiting
+                        # distinct regions is the natural substitute for the
+                        # old "clear the sigils" dopamine loop. Soft score only.
+                        if bool(getattr(self, "free_play", False)) and rst["visits"] == 1:
+                            self.score += 5.0 * MEUM
+                            self.tags.add("explorer")
+                            visited = sum(
+                                1 for st in (getattr(self, "region_state", {}) or {}).values()
+                                if int(st.get("visits", 0) or 0) > 0
+                            )
+                            self.push_status(
+                                f"[EXPLORE] first visit to '{r['name']}' "
+                                f"({visited} regions touched — still no forced objective)"
+                            )
+                _micro = self.micro.drive(self.t)
+                if _micro:
+                    try:
+                        self.music.dj = max(0.0, min(1.0, self.music.dj + _micro[0] * 0.05))
+                    except Exception:
+                        pass
             # Re-evaluate protected activities every tick: area + state + music.
             try:
-                self._refresh_activities(audio_rms=abs(sample))
+                self._refresh_activities(audio_rms=_ar)
             except Exception:
                 pass
             if self._teleport_cd > 0:
@@ -5413,12 +5361,16 @@ class Game:
                 "nexus": 1.20,     # rewards combo chains + portals
                 "pilgrimage": 0.95,# slower accrual, larger level jumps via waypoints
             }.get(_obj, 1.0)
-            if abs(sample) > 0.55:
-                self.score += MEUM * abs(sample) * self.difficulty_mult * (0.7 if _obj == "harvest" else 1.0)
-            # SIGIL_INTERACTION_2026: never auto-collect from player angle.
-            # Sigils, when explicitly enabled, require the normal click/activate
-            # interaction. This prevents spawning on a target from feeling like
-            # the player is physically trapped inside a sigil.
+            if _ar > 0.55:
+                self.score += MEUM * _ar * self.difficulty_mult * (0.7 if _obj == "harvest" else 1.0)
+            # Sigils — only when the world actually has them (nexus / explicit hook)
+            if getattr(self.sigils, "count", 0) > 0:
+                for _k, r in self.sigils.collect(self.angle):
+                    self.combo += 1
+                    self.score += MEUM * r * self.difficulty_mult * self.combo * _obj_mult
+                    self._reward_quests("collect", 1)
+                    self.purse.earn(1, "sigil")
+                    self.sfx.trigger("chime", 0.9)
             # Resources (open-world harvest)
             for _k, v in self.resources.harvest(self.angle):
                 self.combo += 1
@@ -5435,11 +5387,9 @@ class Game:
                 self.hp = max(0.0, self.hp - dmg * 12.0 * dt)
                 if _obj == "siege":
                     self.score += 0.35 * dmg * self.difficulty_mult  # risk reward
-                if self.hp <= 0.0:
-                    try: self.critical.on_death(self)
-                    except Exception: pass
-            # Portals (open-world travel)
-            if self._teleport_cd <= 0:
+            # Portals remain as spatial landmarks in planetary mode; travel is
+            # physical thrust/orbit transfer, never an invisible teleport.
+            if self._teleport_cd <= 0 and getattr(self, "physics_mode", "") != "planetary_gravity":
                 dest = self.portals.try_teleport(self.angle)
                 if dest is not None:
                     self.angle = dest
@@ -5489,14 +5439,13 @@ class Game:
             # (collect/harvest already happened above — progress those quests)
             for name, rec in list(self._remote_steers.items()):
                 rec[0] = (rec[0] + dt * MEUM * math.tau * (1.0 + 0.35 * rec[2])) % math.tau
-                if getattr(self, "primary_focus", "explore") == "sigils" and getattr(self.sigils, "count", 0) > 0:
-                    for k, (a, r) in enumerate(self.sigils.pos):
-                        if k in self.sigils.collected:
-                            continue
-                        d = abs((a - rec[0] + math.pi) % math.tau - math.pi)
-                        if d <= 0.31 * max(0.25, r):
-                            self.sigils.collected.add(k)
-                            rec[1] += MEUM * r * self.difficulty_mult * _obj_mult
+                for k, (a, r) in enumerate(self.sigils.pos):
+                    if k in self.sigils.collected:
+                        continue
+                    d = abs((a - rec[0] + math.pi) % math.tau - math.pi)
+                    if d <= 0.31 * max(0.25, r):
+                        self.sigils.collected.add(k)
+                        rec[1] += MEUM * r * self.difficulty_mult * _obj_mult
             threshold = 5 + self.level + int(MEUM * self.level)
             if _obj == "pilgrimage":
                 threshold = max(3, threshold - 2)
@@ -5531,6 +5480,7 @@ class Game:
                     "type": "snap",
                     "t": round(self.t, 3),
                     "angle": round(self.angle, 6),
+                    "physics": self.planetary.to_dict(),
                     "score": round(self.score, 3),
                     "level": self.level,
                     "combo": self.combo,
@@ -5543,31 +5493,51 @@ class Game:
                         for name, rec in self._remote_steers.items()
                     },
                     "visual_view": self.visual_state(),
-                    "character_design_average": round(self._character_population_average(), 4),
                     "authoritative": True,
                 })
         else:
             snap = self.last_snap
             if snap:
                 self.angle = float(snap.get("angle", self.angle))
-                self.score = float(snap.get("score", self.score))
-                self.level = int(snap.get("level", self.level))
-                self.combo = int(snap.get("combo", self.combo))
+                _ph=snap.get("physics") or {}
+                if isinstance(_ph,dict):
+                    try:
+                        self.planetary.t=float(_ph.get("t",self.planetary.t))
+                        self.planetary.pos=tuple(float(x) for x in _ph.get("pos",self.planetary.pos))
+                        self.planetary.vel=tuple(float(x) for x in _ph.get("vel",self.planetary.vel))
+                        self.planetary.gravity=tuple(float(x) for x in _ph.get("gravity",self.planetary.gravity))
+                        self.planetary.accel=tuple(float(x) for x in _ph.get("accel",self.planetary.accel))
+                        self.planetary.current_planet=_ph.get("planet",self.planetary.current_planet)
+                        self.planetary.landed=bool(_ph.get("landed",self.planetary.landed))
+                    except Exception: pass
+                # R32.9 SAVESTATE IN SHARED WORLDS: the host is authoritative for the WORLD (physics, sigils,
+                # difficulty, view); a player's own progress (score, level, combo, economy) is theirs — from
+                # their local savestate, or the one the host kept for them ("given"). Never the host's score.
+                if not getattr(self, "_own_progress", False):
+                    mine = (snap.get("remotes") or {}).get(self.player_name) or {}
+                    if "score" in mine:
+                        self.score = float(mine["score"])
+                    if "level" in mine:
+                        self.level = int(mine["level"])
                 if isinstance(snap.get("visual_view"), dict):
                     self.visual_view = dict(snap["visual_view"])
                     self.visual_signal_id = str(self.visual_view.get("visual_signal_id") or self.visual_signal_id)
                 self.difficulty_mult = float(snap.get("difficulty_mult", self.difficulty_mult))
-                if snap.get("character_design_average") is not None:
-                    try: self.character.external_population_average=float(snap.get("character_design_average"))
-                    except Exception: pass
                 collected = snap.get("sigils") or []
                 if isinstance(collected, list):
                     self.sigils.collected = set(int(k) for k in collected)
                 rem = snap.get("remotes")
                 self.remotes = rem if isinstance(rem, dict) else {}
             if self.net.sock is not None:
-                self.net.send({"type": "hello", "name": self.player_name, "seed": self.id["seed"], "design_score": round(self.character.record_design(source="network"),4)})
-                self.net.send({"type": "steer", "name": self.player_name, "t": round(self.t, 2), "angle": round(self.angle, 6), "steer": round(self.steer, 4)})
+                if not getattr(self, "_hello_sent", False):
+                    self._hello_sent = True
+                    self.net.send({"type": "hello", "name": self.player_name, "seed": self.id["seed"],
+                                   "save": self.economy_snapshot() if getattr(self, "_own_progress", False) else None})
+                if not getattr(self, "_world_shared", False):
+                    self._world_shared = True
+                    self.share_world()
+                self.net.send({"type": "steer", "name": self.player_name, "t": round(self.t, 2), "angle": round(self.angle, 6),
+                               "steer": round(self.steer, 4), "score": round(self.score, 3), "level": self.level})
         # GAME_FILE_TASKS_2026: replay feeds recorded inputs back in — the world
         # is f(seed, t), so re-simulating the recorded steer reproduces the
         # session exactly on any machine.
@@ -5605,10 +5575,6 @@ class Game:
         if _capture_audio:
             self._audio_samples.append(float(sample))
         self.t += dt
-        try:
-            self.temporal_seed.update(self.t)
-        except Exception:
-            pass
         return sample, layers
 
     def save_recording(self, path, make_wav=False):
@@ -5624,12 +5590,6 @@ class Game:
         self.replay_idx = 0
         return meta, len(rows)
 
-    def _character_population_average(self):
-        """Population-facing design average: local design + observed network players."""
-        vals=[self.character.record_design(source="population")] + [float(v) for v in self._remote_design.values()]
-        prior=float(self.character.global_prior)
-        return max(0.0,min(1.0,(prior + sum(vals)/max(1,len(vals))) / 2.0))
-
     def _drain_net(self):
         """Pull transport messages (chat, sys, remote steers) into game state."""
         while True:
@@ -5644,14 +5604,18 @@ class Game:
                 self.push_status(str(obj.get("text", "")))
             elif mtype == "hello" and self.net.host_mode:
                 name = str(obj.get("name") or "Player")
-                try: self._remote_design[name]=float(obj.get("design_score",0.5))
-                except Exception: self._remote_design[name]=0.5
+                saves = self.__dict__.setdefault("_remote_saves", {})
+                if isinstance(obj.get("save"), dict):
+                    saves[name] = obj["save"]                     # their local savestate (recorded on their side)
+                elif name in saves:
+                    self.net.broadcast({"type": "restore", "to": name, "save": saves[name]})   # "given" by this world
                 if name not in self._remote_steers:
                     self._remote_steers[name] = [
                         meum_angle(_safe_int_seed(self.id["seed"]) + len(self._remote_steers) * 31),
                         0.0, 0.0,
                     ]
                     self.push_status(f"{name} joined the orbit.")
+                    self.share_world()
             elif mtype == "steer" and self.net.host_mode:
                 name = str(obj.get("name") or "Player")
                 rec = self._remote_steers.get(name)
@@ -5660,10 +5624,82 @@ class Game:
                     self._remote_steers[name] = rec
                 try:
                     rec[2] = float(obj.get("steer") or 0.0)
+                    if "score" in obj:
+                        rec[1] = float(obj.get("score") or 0.0)     # their own progress, not the host's
+                        sv = self.__dict__.setdefault("_remote_saves", {}).setdefault(name, {})
+                        sv["score"] = rec[1]; sv["level"] = int(obj.get("level", sv.get("level", 1)) or 1)
                 except Exception:
                     pass
             elif mtype == "snap":
                 self.last_snap = obj
+            elif mtype == "restore" and not self.net.host_mode and obj.get("to") == self.player_name:
+                if not getattr(self, "_own_progress", False) and isinstance(obj.get("save"), dict):
+                    self.load_economy(obj["save"]); self._own_progress = True     # the shared world gave our state back
+                    self.push_status("Your progress in this world was restored by the host.")
+            elif mtype == "world":
+                self._on_world_info(obj)
+
+    # ---- GROOVEBOX_R23R_WORLD_BLEND_20261101: my world / their world / blend / ratio ----
+    @staticmethod
+    def parse_world_pref(text):
+        t = str(text or "").strip().lower()
+        named = {"my": 1.0, "mine": 1.0, "my world": 1.0, "their": 0.0, "theirs": 0.0, "their world": 0.0,
+                 "blend": 0.5, "world blend": 0.5, "": 0.5}
+        if t in named:
+            return named[t]
+        try:
+            return max(0.0, min(1.0, float(t)))
+        except Exception:
+            return 0.5
+
+    @staticmethod
+    def combined_share(mine, theirs):
+        """Own-world share from both players' simultaneous choices (same rule on both sides)."""
+        mine = max(0.0, min(1.0, float(mine))); theirs = max(0.0, min(1.0, float(theirs)))
+        if mine >= 0.999 and theirs >= 0.999:
+            return 1.0                       # both "my world": minimal coupling, each keeps their own
+        if mine <= 0.001 and theirs <= 0.001:
+            return 0.5                       # both "their world": maximal coupling, full blend
+        return (mine + (1.0 - theirs)) / 2.0
+
+    def share_world(self):
+        if not getattr(self, "online", False):
+            return
+        msg = {"type": "world", "name": getattr(self, "player_name", "Player"),
+               "seed": self.id["seed"], "pref": float(self.world_pref)}
+        try:
+            if self.net.host_mode:
+                self.net.broadcast(msg)
+            else:
+                self.net.send(msg)
+        except Exception as exc:
+            print(f"[world] share failed: {exc}")
+
+    def set_world_pref(self, pref):
+        self.world_pref = max(0.0, min(1.0, float(pref)))
+        self.share_world(); self._apply_world_blend()
+
+    def _on_world_info(self, obj):
+        if obj.get("seed") is None or str(obj.get("seed")) == str(self.id["seed"]) and obj.get("name") == getattr(self, "player_name", None):
+            return
+        peer = {"name": str(obj.get("name") or "Player"), "seed": obj.get("seed"), "pref": float(obj.get("pref", 0.5))}
+        if peer != self.world_peer:
+            first = self.world_peer is None
+            self.world_peer = peer
+            if first:
+                self.share_world()          # answer so both sides know both choices
+            self._apply_world_blend()
+
+    def _apply_world_blend(self):
+        peer = self.world_peer
+        if not peer:
+            return
+        share = self.combined_share(self.world_pref, peer["pref"])
+        held = list(getattr(self.features, "held", []) or [])
+        self.features = FeatureGrammar.blended(self.id["seed"], peer["seed"], share)
+        self.features.held = held
+        mode = "my world" if share >= 0.999 else ("their world" if share <= 0.001 else f"world blend {share:.0%} mine")
+        self.push_status(f"[WORLD] with {peer['name']}: {mode} (you chose {self.world_pref:g}, they chose {peer['pref']:g})")
 
     def reset_world(self):
         # Preserve primary_focus: do not re-inject a full sigil ring into free-play.
@@ -5673,6 +5709,7 @@ class Game:
         self.level = 1
         self.score = 0.0
         self.angle = meum_angle(_safe_int_seed(self.id["seed"]) * MEUM_INV)
+        self.planetary = PlanetaryWorld(_safe_int_seed(self.id["seed"]))
         self.difficulty_mult = {
             "tutorial": 0.5, "standard": 1.0, "master": 1.7, "meum_insane": 2.4,
         }.get(self.difficulty, 1.0)
@@ -5933,8 +5970,6 @@ class Game:
                 self.send_chat("system", f"accepted {q['title']}")
             else:
                 self.send_chat("system", "no quest available")
-        elif line in ("/refine", "/craft-refine"):
-            self.send_chat("system", self.refine_starter_supplies())
         elif line.startswith("/buy"):
             parts = line.split()
             idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
@@ -6166,7 +6201,6 @@ _ACTIVITY_CLASSES = (
     "trade",           # merchant / store interactions
     "quest_gate",      # objective-linked events
     "combat",          # pve / pvp encounter surfaces
-    "meteorite",       # rare environmental impact events
 )
 
 # Which loom-region tiers and player tags permit each activity class.
@@ -6181,7 +6215,6 @@ _ACTIVITY_AREA_TAGS = {
     "trade":         {"keel", "rind", "mote"},
     "quest_gate":    {"sigil", "fault", "dune"},
     "combat":        {"barb", "lobe", "vane"},
-    "meteorite":     {"fault", "dune", "vane", "whorl", "culm"},
 }
 
 _ACTIVITY_STATE_TAGS = {
@@ -6193,7 +6226,6 @@ _ACTIVITY_STATE_TAGS = {
     "trade":         {"trade", "safe", "gold"},
     "quest_gate":    {"quest", "objective"},
     "combat":        {"combat", "pve", "pvp"},
-    "meteorite":     {"explore", "movement", "survival"},
 }
 
 
@@ -6266,30 +6298,19 @@ class ProtectedActivityGate:
             return True
         return bool(tags & needed) or free_play
 
-    def event_probability(self, cls, *, region_name=None, region_tier=0,
-                          player_tags=None, hp=100.0, objective=None, free_play=True,
-                          audio_rms=0.0, phase=0.0, energy=0.5, entropy=None):
-        """Return only the statistical chance for an event class.
-
-        Genre/mood/topology/tags are descriptors that shape this probability;
-        they never become deterministic requirements or forced gameplay.
-        """
+    def is_live(self, cls, *, region_name=None, region_tier=0,
+                player_tags=None, hp=100.0, objective=None, free_play=True,
+                audio_rms=0.0, phase=0.0, energy=0.5, entropy=None):
+        """All three gates must pass.  Otherwise the activity simply does not exist."""
         if cls not in _ACTIVITY_CLASSES:
-            return 0.0
-        base = 0.04 + 0.28 * self.affinity.get(cls, 0.0)
-        musical = 0.22 * (0.35 * float(energy) + 0.25 * abs(math.sin(float(phase) + self.affinity.get(cls,0.0)*math.tau)))
-        if entropy is not None:
-            musical += 0.10 * (float(entropy) if cls in ("arcade","spell_cast","combat") else (1.0-float(entropy)))
-        area = 1.0 if self.area_allows(cls, region_name, region_tier) else 0.35
-        state = 1.0 if self.state_allows(cls, player_tags, hp, objective, free_play) else 0.55
-        return max(0.0, min(0.92, (base + musical) * area * state))
-
-    def is_live(self, cls, **kwargs):
-        chance = self.event_probability(cls, **kwargs)
-        # Stable deterministic sampling bucket; no event tag is a hard gate.
-        bucket = int(float(kwargs.get("phase", 0.0)) * 2.0)
-        roll = _residue(self.seed, f"event:{cls}:{bucket}")
-        return roll < chance
+            return False
+        if not self.area_allows(cls, region_name, region_tier):
+            return False
+        if not self.state_allows(cls, player_tags, hp, objective, free_play):
+            return False
+        if not self.music_allows(cls, audio_rms, phase, energy, entropy=entropy):
+            return False
+        return True
 
     def describe(self, cls, live, **params):
         """Straightforward text that only uses nouns/adjectives tied to real params.
@@ -6356,7 +6377,7 @@ class CrossCorrelationKernel:
 
         # Shared field coordinates
         field = {
-            "u": (phase / max(math.tau, 1e-9) + _residue(self.seed, "cc/u")) % 1.0,
+            "u": (phase / math.tau + _residue(self.seed, "cc/u")) % 1.0,
             "rho": 0.35 + 0.65 * ent,
             "energy": 0.25 * rms + 0.75 * (0.4 + 0.6 * ent),
             "t": t,
@@ -6411,7 +6432,7 @@ def instant_video_frame(seed, t=0.0, w=320, h=180, *,
                         live_activities=None, region_name=None, region_tier=0,
                         audio_rms=0.0, music_entropy=0.5, music_phase=0.0,
                         goava_active=False, software_kind="videogame",
-                        sequential_nums=None, engine_mask=None):
+                        sequential_nums=None, engine_mask=None, seed_script=None):
     """Pure instantaneous RGB frame — same fractal object path as host video.
 
     Prevalence (most → least relevant to what appears):
@@ -6451,6 +6472,11 @@ def instant_video_frame(seed, t=0.0, w=320, h=180, *,
     # Book fractal set field (prevalent geometry from sequential nums / playlist)
     try:
         _seq = list(sequential_nums or []) or [float(seed)]
+        try:
+            _sc = seed_script_channels(seed_script if seed_script is not None else (COMPOSITION_META.get("seed_script", "") if "COMPOSITION_META" in globals() else ""), t)
+            _seq = [float(_sc["x"]), float(_sc["y"]), float(_sc["z"]), float(_sc["scalar"])] + _seq
+        except Exception:
+            pass
         _ph = 0
         _set = eski_fractal_pick(int(seed) & 0x7FFFFFFF, sequential_nums=_seq, playlist_hash=_ph)
         _c = float((_seq[0] * MEUM_INV) % 2.0 - 1.0)
@@ -6463,7 +6489,7 @@ def instant_video_frame(seed, t=0.0, w=320, h=180, *,
         _c = 0.0
         _set = "wormhill"
     # Radial + angular field modulated by energy, spin, and book fractal Y
-    rr = _np.sqrt(xx * xx + yy * yy) + 1e-6
+    rr = _np.sqrt(xx * xx + yy * yy)
     ang = _np.arctan2(yy, xx)
     wave = _np.sin(ang * (2.0 + 3.0 * grid) + float(t) * spin * math.tau
                    + field["u"] * math.tau + float(_yf)) * 0.5 + 0.5
@@ -6565,6 +6591,10 @@ def instant_video_frame(seed, t=0.0, w=320, h=180, *,
                 rgb[y2, x2, :] = _np.clip(rgb[y2, x2, :] + 0.08 * boost, 0.0, 1.0)
     except Exception:
         pass
+    # GROOVEBOX_R23R_GRAY_VIDEO_BG_20261103: gray background (dark pixels blend toward it).
+    rgb = _np.clip(rgb, 0.0, 1.0)
+    _bg = _np.asarray((62, 63, 66), dtype=_np.float32) / 255.0
+    rgb = rgb + _bg * (1.0 - rgb.max(axis=2, keepdims=True))
     return _np.clip(rgb, 0.0, 1.0).astype(_np.float32)
 
 
@@ -7029,7 +7059,10 @@ class LocalChess:
         return select_views(int(count), self.id["seed"])
 
     def visual_state(self):
-        return {**self.visual_view, "composition_fingerprint": self.id.get("composition_fingerprint"), "visual_signal_id": self.visual_signal_id, "spatial_fingerprint": self.spatial_state.get("fingerprint", ""), "spatial_version": self.spatial_state.get("version", "")}
+        _sp = getattr(self, "spatial_state", None) or {}
+        return {**dict(getattr(self, "visual_view", {}) or {}), "composition_fingerprint": self.id.get("composition_fingerprint"),
+                "visual_signal_id": getattr(self, "visual_signal_id", ""), "spatial_fingerprint": _sp.get("fingerprint", ""),
+                "spatial_version": _sp.get("version", "")}
 
     def spatial_snapshot(self, depth=3, roots=5):
         """Return a deterministic finite window of the infinite spatial universe."""
@@ -7086,6 +7119,13 @@ class LocalChess:
 def _mixu(seed, label):
     h = hashlib.blake2b(("%s#%s" % (seed, label)).encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(h, "big") / 18446744073709551616.0
+
+
+# GROOVEBOX_R23R_GAME_METHOD_REPAIR_20261101: these Game methods were indented into
+# LocalChess by an old edit, so Game.tick crashed on visual_state(). Re-attach them.
+for _m in ("set_deterministic_view", "deterministic_viewset", "visual_state", "spatial_snapshot"):
+    if not hasattr(Game, _m) and hasattr(LocalChess, _m):
+        setattr(Game, _m, getattr(LocalChess, _m))
 
 
 class SlotReels:
@@ -7397,873 +7437,168 @@ class PokerTable:
 
 # ---------------------------------------------------------------------------
 if HAS_UI:
-    class ProceduralWorldRenderer:
-        """Deterministic pseudo-3D presentation layer for the open world.
+    class BoundMediaRuntime:
+        """Low-overhead package-local carrier/operator media bridge.
 
-        The simulation remains seed-driven, while this layer turns its canonical
-        1D/2D parameters into a full 3D-feeling scene: X/Z world travel, Y
-        elevation, depth-sorted meshes, billboard sprites, characters, props,
-        particles, and a screen-space 2.5D overlay.  No external art assets are
-        required; every visual is generated from the world seed.
+        Video frames are decoded by Qt on their own cadence and cached as QImage;
+        paintEvent only blits cached images.  Decoder/player counts are bounded so
+        adding many instrument bindings cannot linearly destroy game FPS.
         """
-        def __init__(self, game):
+        def __init__(self, game, owner=None):
             self.game = game
-            self.seed = int(getattr(game, "id", {}).get("seed", 0) or 0)
-            self.phase = 0.0
-            self._ambient_cd = 0.0
-            self.asset_cache = {}
-            self.startup_assets = self._generate_startup_assets()
-
-        def _generate_startup_assets(self):
-            """Generate a deterministic local asset library at game startup.
-
-            Assets are faceted GOAVA-like visual objects: layered translucent
-            polygons, recursive micro-facets and bounded alpha.  They are tied
-            to the world seed and later selected by chunk/object coordinate, so
-            the same area always reconstructs the same visual material.
-            """
-            kinds = ("terrain", "foliage", "crystal", "ruin", "water", "character", "portal", "road")
-            out = {}
-            for i, kind in enumerate(kinds):
-                key = f"startup:{kind}:{i}"
-                out[key] = self._make_asset_texture(key, 96, 96)
-            return out
-
-        def _make_asset_texture(self, key, w=96, h=96):
-            img = QImage(int(w), int(h), QImage.Format.Format_ARGB32_Premultiplied)
-            img.fill(QColor(0, 0, 0, 0))
-            pp = QPainter(img)
-            pp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            r0 = self._rng(key + ":h")
-            hue = int((r0 * 360.0) % 360)
-            base = QColor.fromHsv(hue, 115 + int(90*self._rng(key+":s")), 95 + int(125*self._rng(key+":v")), 88)
-            pp.setPen(Qt.PenStyle.NoPen)
-            # Irregular material tile, never an opaque rectangle.
-            basepts=[]
-            for k in range(9):
-                aa=k*math.tau/9.0; rr=0.72+0.25*self._rng(f"{key}:base:{k}")
-                basepts.append(QPointF(w*.5+math.cos(aa)*w*.62*rr,h*.5+math.sin(aa)*h*.62*rr))
-            pp.setBrush(base); pp.drawPolygon(QPolygonF(basepts))
-            # Multi-scale GOAVA/fractal facets.
-            for layer in range(4):
-                n = 5 + layer * 3
-                for j in range(n):
-                    q = self._rng(f"{key}:facet:{layer}:{j}")
-                    x = q * w
-                    y = self._rng(f"{key}:fy:{layer}:{j}") * h
-                    rad = (0.10 + 0.18*self._rng(f"{key}:fr:{layer}:{j}")) * min(w,h) / (1+0.45*layer)
-                    hh = (hue + int(80*self._rng(f"{key}:fh:{layer}:{j}"))) % 360
-                    cc = QColor.fromHsv(hh, 120 + int(100*self._rng(f"{key}:fs:{layer}:{j}")), 110 + int(120*self._rng(f"{key}:fv:{layer}:{j}")), 32 + layer*18)
-                    pts = [QPointF(x + math.cos(k*math.tau/5.0 + q)*rad, y + math.sin(k*math.tau/5.0 + q)*rad) for k in range(5)]
-                    pp.setBrush(cc); pp.drawPolygon(pts)
-            pp.setPen(QPen(QColor(255,255,255,45), 1))
-            for j in range(7):
-                y = (j+1)*h/8.0
-                pp.drawLine(QPointF(0,y), QPointF(w,h-y))
-            pp.end()
-            return img
-
-        def _asset(self, key, kind="terrain"):
-            k = f"{kind}:{key}"
-            if k not in self.asset_cache:
-                self.asset_cache[k] = self._make_asset_texture(k)
-            return self.asset_cache[k]
-
-        def _draw_texture_facets(self, p, x, y, sx, sy, key, kind, alpha=70):
-            img = self._asset(key, kind)
-            p.save()
-            p.setOpacity(max(0.0, min(1.0, alpha / 255.0)))
-            p.drawImage(QRectF(x-sx, y-sy, sx*2.0, sy*2.0), img)
-            p.restore()
-
-        def _rng(self, tag):
-            return _residue(self.seed, "presentation:" + str(tag))
-
-        def _world_point(self, angle, radius, y=0.0):
-            return (float(radius) * vg_cos(float(angle)), float(y),
-                    float(radius) * vg_sin(float(angle)))
-
-        def _terrain_height(self, wx, wz):
-            # Multi-octave deterministic heightfield. Shared samples ensure adjacent
-            # cells meet exactly, giving true connected terrain rather than tiles.
-            x=float(wx); z=float(wz); h=0.0; amp=1.0; freq=0.055
-            for o in range(4):
-                gx=math.floor(x*freq); gz=math.floor(z*freq)
-                fx=x*freq-gx; fz=z*freq-gz
-                def v(ix,iz): return self._rng(f'th:{o}:{gx+ix}:{gz+iz}')*2.0-1.0
-                def sm(t): return t*t*(3.0-2.0*t)
-                a=v(0,0); b=v(1,0); c=v(0,1); d=v(1,1)
-                vx=(a+(b-a)*sm(fx)) + ((c+(d-c)*sm(fx))-(a+(b-a)*sm(fx)))*sm(fz)
-                h += vx*amp
-                amp*=0.48; freq*=1.92
-            return h*1.15
-
-        def _draw_layered_terrain(self, p, project, cx, cy, R):
-            """Connected terrain topology: shared heightfield vertices + triangular faces.
-
-            The mesh is deterministic and chunk-addressed.  Each cell shares its
-            vertex heights with neighbors, while diagonal selection and material
-            facets vary by seed so the ground has continuous topology instead of
-            a collection of rectangles.
-            """
-            g=self.game; px=float(getattr(g,'player_x',0.0)); pz=float(getattr(g,'player_z',0.0))
-            span=8; step=2.5
-            # WORLD-SPACE TERRAIN_2026: mesh vertices are keyed to absolute
-            # world coordinates.  Camera/player motion only changes which part
-            # of the canonical terrain is visible; it never regenerates terrain
-            # around the player.
-            base_ix = math.floor(px / step)
-            base_iz = math.floor(pz / step)
-            verts={}
-            for iz in range(-span,span+1):
-                for ix in range(-span,span+1):
-                    cell_x = base_ix + ix; cell_z = base_iz + iz
-                    wx=cell_x*step; wz=cell_z*step; wy=self._terrain_height(wx,wz)
-                    dx=wx-px; dz=wz-pz; rr=math.hypot(dx,dz)
-                    aa=math.atan2(dz,dx)
-                    verts[(ix,iz)]=project(aa,rr,wy,0.95+0.025*abs(iz))
-            for iz in range(-span,span):
-                for ix in range(-span,span):
-                    a=verts[(ix,iz)]; b=verts[(ix+1,iz)]; c=verts[(ix,iz+1)]; d=verts[(ix+1,iz+1)]
-                    diag = self._rng(f'tdiag:{base_ix}:{base_iz}:{ix}:{iz}') > 0.5
-                    tris=((a,b,d),(a,d,c)) if diag else ((a,b,c),(b,d,c))
-                    for ti,(u,v,w) in enumerate(tris):
-                        slope=abs(u[1]-v[1])+abs(v[1]-w[1])+abs(w[1]-u[1])
-                        q=self._rng(f'tmat:{ix}:{iz}:{ti}')
-                        if slope>18: kind='rock'
-                        elif q<0.12: kind='water'
-                        elif q<0.30: kind='foliage'
-                        else: kind='terrain'
-                        hue={'water':195,'foliage':105,'rock':35,'terrain':75}[kind]
-                        alpha={'water':205,'foliage':225,'rock':242,'terrain':238}[kind]
-                        col=QColor.fromHsv(int(hue+35*self._rng(f'thue:{ix}:{iz}:{ti}'))%360,105+int(70*q),105+int(90*q),alpha)
-                        p.setPen(QPen(QColor.fromHsv(int(hue)%360,100,220,150),1)); p.setBrush(col)
-                        p.drawPolygon(QPolygonF([QPointF(u[0],u[1]),QPointF(v[0],v[1]),QPointF(w[0],w[1])]))
-                        # restrained GOAVA microfacet overlays on a subset of faces
-                        if self._rng(f'tfacet:{ix}:{iz}:{ti}') > (0.30 if getattr(g.scene,'goava',False) else 0.68):
-                            mx=(u[0]+v[0]+w[0])/3; my=(u[1]+v[1]+w[1])/3
-                            r=max(1.0, min(8.0, abs(v[0]-u[0])*0.16))
-                            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor.fromHsv(int(hue+70)%360,150,230,105))
-                            p.drawPolygon(QPolygonF([QPointF(mx-r,my),QPointF(mx+r*.4,my-r*.7),QPointF(mx+r*.5,my+r*.8)]))
-
-        def _draw_meum_mesh(self, p, project, cx, cy, R):
-            """Render connected 3-D scenograph faces, not just lines/grids.
-
-            Each active Meum object contributes a small local polyhedral patch;
-            deterministic cross-links then join nearby objects into triangular
-            faces.  GOAVA increases face density/transparency, while ordinary
-            seeds still receive a substantial baseline so the scenograph reads
-            as volumetric geometry.
-            """
-            g = self.game
-            layers = [L for L in getattr(g.scene, "layers", []) if L.get("on", True)]
-            if not layers:
+            self.owner = owner
+            self.root = os.path.dirname(os.path.abspath(__file__))
+            self.meta = dict((game.meta or {}).get("game_bound_media") or {})
+            self.carrier_image = None
+            self.instrument_images = {}
+            self.players = []
+            self.video_players = []
+            self.audio_players = []
+            self._active = True
+            if not HAS_MEDIA_UI:
                 return
-            goava = bool((getattr(g, "scene", None) and getattr(g.scene, "goava", False)) or
-                         (getattr(g, "id", {}) or {}).get("goava_active", False) or
-                         (getattr(g, "id", {}) or {}).get("engine_mask", {}).get("goava", False))
-            pts3 = []
-            for i, L in enumerate(layers):
-                a = float(L.get("yaw", 0.0)); r = float(L.get("dist", 1.0))
-                # Real case handling — no microscopic epsilon.
-                # depth == 0 → unit depth (identity scale).
-                # radius == 0 → skip local patch (center still used for links).
-                dep = float(L.get("depth", 1.0))
-                if dep == 0.0:
-                    dep = 1.0
-                rad = abs(float(L.get("radius", MEUM_NORM)))
-                ph = float(L.get("face_phase", 0.0)) + self.phase * (MEUM_NORM + MEUM_INV / max(1, i + 1))
-                corners = []
-                if rad > 0.0:
-                    for k in range(4):
-                        th = ph + k * math.tau / 4.0 + float(L.get("face_twist", 0.0)) * PHI_INV
-                        rr = r + rad * (MEUM_NORM + (MEUM_INV / (k + 1)) * self._rng(f"mesh:r:{i}:{k}"))
-                        yy = float(L.get("pitch", 0.0)) + rad * PHI_INV * vg_sin(th * MEUM + k)
-                        if r == 0.0:
-                            aa = a
-                        else:
-                            aa = a + (rad / abs(r)) * vg_sin(th) * MEUM_NORM
-                        corners.append(project(aa, rr, yy, dep + MEUM_INV * vg_cos(th)))
-                center = project(a, r, float(L.get("pitch", 0.0)), dep)
-                pts3.append((L, corners, center))
-            # Local faces: two crossed triangles per object.  This is the
-            # primary volumetric GOAVA/Meum surface signal.
-            for i,(L,corners,center) in enumerate(pts3):
-                hue=float(L.get("hue",0.5))*360.0
-                fc=max(2,int(L.get("face_count",4)))
-                for f in range(fc):
-                    a=corners[(f*2)%4]; b=corners[(f*2+1)%4]; c=corners[(f*2+2)%4]
-                    if goava or f < 3 or self._rng(f"mesh:keep:{i}:{f}") > 0.42:
-                        alpha=(32 if not goava else 48) + int(18*float(L.get("life",0.7)))
-                        col=QColor.fromHsv(int(hue + 18*f + 25*self._rng(f"mesh:h:{i}:{f}"))%360,
-                                           150 + int(70*self._rng(f"mesh:s:{i}:{f}")),
-                                           130 + int(100*self._rng(f"mesh:v:{i}:{f}")), alpha)
-                        p.setPen(QPen(QColor.fromHsv(int(hue+45)%360,130,235,65 if goava else 38),1))
-                        p.setBrush(col)
-                        p.drawPolygon(QPolygonF([QPointF(a[0],a[1]),QPointF(b[0],b[1]),QPointF(c[0],c[1])]))
-            # Cross-object triangular faces. Deterministic pseudo-random skips
-            # prevent a regular lattice and produce the requested irregular
-            # faceted/GOAVA topology.
-            n=len(pts3)
-            density=0.78 if goava else 0.46
-            for i in range(n):
-                for j in range(i+1,min(n,i+6)):
-                    if self._rng(f"mesh:edge:{i}:{j}") > density:
-                        continue
-                    k=i+1+int(self._rng(f"mesh:tri:{i}:{j}")*max(1,n-i-1))
-                    if k>=n or k==j:
-                        k=(j+1)%n
-                    pa=pts3[i][2]; pb=pts3[j][2]; pc=pts3[k][2]
-                    hue=(float(pts3[i][0].get("hue",0.5))*360.0 + 35*j) % 360.0
-                    alpha=26 if not goava else 42
-                    p.setPen(QPen(QColor.fromHsv(int(hue)%360,160,240,55 if goava else 35),1))
-                    p.setBrush(QColor.fromHsv(int(hue)%360,145,205,alpha))
-                    p.drawPolygon(QPolygonF([QPointF(pa[0],pa[1]),QPointF(pb[0],pb[1]),QPointF(pc[0],pc[1])]))
+            vp = dict(self.meta.get("visual_policy") or {})
+            ap = dict(self.meta.get("audio_policy") or {})
+            self.max_video = max(1, min(8, int(vp.get("max_live_video_decoders", 4) or 4)))
+            self.max_audio = max(1, min(16, int(ap.get("max_live_audio_players", 8) or 8)))
+            self.carrier_gain = max(0.0, min(1.0, float(ap.get("carrier_gain", .45) or .45)))
+            self.instrument_gain = max(0.0, min(1.0, float(ap.get("instrument_gain", .14) or .14)))
+            self._start()
 
-        def _draw_volumetric_linkages(self, p, project, cx, cy, R):
-            """Dense but bounded deterministic 3-D linkage field.
+        def _path(self, p):
+            p = str(p or "")
+            if not p: return ""
+            if os.path.isabs(p): return p if os.path.isfile(p) else ""
+            q = os.path.realpath(os.path.join(self.root, p))
+            return q if os.path.isfile(q) else ""
 
-            This deliberately adds *filled* triangular/quadrilateral faces plus
-            sparse line segments.  The probability field is seed-derived, so
-            the apparent randomness is repeatable and the linkage density can
-            rise with GOAVA without becoming a uniform wireframe.
-            """
-            g = self.game
-            layers = [L for L in getattr(g.scene, "layers", []) if L.get("on", True)]
-            if not layers:
-                return
-            goava = bool((getattr(g, "scene", None) and getattr(g.scene, "goava", False)) or
-                         (getattr(g, "id", {}) or {}).get("goava_active", False) or
-                         (getattr(g, "id", {}) or {}).get("engine_mask", {}).get("goava", False))
-            nodes=[]
-            for i,L in enumerate(layers):
-                a=float(L.get("yaw",0.0)); r=float(L.get("dist",1.0))
-                d=float(L.get("depth",1.0))
-                if d == 0.0:
-                    d = 1.0
-                x,y,z=project(a,r,float(L.get("pitch",0.0)),d)
-                nodes.append((x,y,z,float(L.get("hue",.5))*360.0,i))
-            n=len(nodes)
-            meta = []
-            for i, L in enumerate(layers):
-                plen = max(1, int(L.get("pattern_length", 16) or 16))
-                zstep = int(L.get("z_step", i * 7)) % plen
-                meta.append((plen, zstep))
+        def _video(self, path, key, *, audio_gain=0.0):
+            path = self._path(path)
+            if not path or len(self.video_players) >= self.max_video: return
+            player = QMediaPlayer(self.owner)
+            sink = QVideoSink(self.owner)
+            if key == "carrier":
+                sink.videoFrameChanged.connect(lambda fr: self._frame(fr, "carrier"))
+            else:
+                sink.videoFrameChanged.connect(lambda fr, k=key: self._frame(fr, k))
+            player.setVideoSink(sink)
+            ao = None
+            if audio_gain > 0 and len(self.audio_players) < self.max_audio:
+                ao = QAudioOutput(self.owner); ao.setVolume(float(audio_gain)); player.setAudioOutput(ao); self.audio_players.append(ao)
+            player.setSource(QUrl.fromLocalFile(path))
+            player.mediaStatusChanged.connect(lambda st, p=player: self._loop_status(st, p))
+            player.play()
+            self.video_players.append((player, sink, ao))
+            self.players.append(player)
 
-            def _z_congruent(i, j, tolerance=0):
-                """Return whether two written algorithm phases may be linked.
+        def _audio(self, path, gain):
+            path = self._path(path)
+            if not path or len(self.audio_players) >= self.max_audio: return
+            p = QMediaPlayer(self.owner); ao = QAudioOutput(self.owner); ao.setVolume(float(gain)); p.setAudioOutput(ao)
+            p.setSource(QUrl.fromLocalFile(path)); p.mediaStatusChanged.connect(lambda st, pp=p: self._loop_status(st, pp)); p.play()
+            self.audio_players.append(ao); self.players.append(p)
 
-                The congruence is evaluated on the greatest-common-divisor
-                lattice.  Different pattern lengths therefore share links only
-                at compatible Z phases; longer algorithm spans do not erase the
-                phase relationship.  A small deterministic tolerance is used for
-                faces spanning three different pattern lengths.
-                """
-                pi, zi = meta[i]; pj, zj = meta[j]
-                g = math.gcd(pi, pj)
-                if ((zi - zj) % g) <= tolerance:
-                    return True
-                # Scale to the common algorithm span.  This second test permits
-                # exact rational phase correspondence when lengths differ.
-                return ((zi * pj - zj * pi) % math.lcm(pi, pj)) == 0
+        def _bind_music_track(self, wav):
+            """MUSIC_ANALOGY_R7: measure the composition once (worker thread) and hand the game its feature
+            track plus the music clock (the player's position), so the world follows what is heard."""
+            player = self.players[-1] if self.players else None
+            game = self.game
 
-            def _link_score(i, j):
-                pi, zi = meta[i]; pj, zj = meta[j]
-                span = math.lcm(pi, pj)
-                congr = 1.0 if _z_congruent(i, j) else 0.0
-                # Near phases on a shared span get a softer chance, while a
-                # broken congruence remains genuinely breakable.
-                dz = abs((zi * pj - zj * pi) % span)
-                dz = min(dz, span - dz)
-                phase = 1.0 - (dz / max(1.0, span * 0.5))
-                return 0.72 * congr + 0.28 * max(0.0, phase)
-
-            # Sparse stochastic-looking strokes: long, medium and micro links.
-            # Their existence is filtered by algorithmic Z-step congruence.
-            seg_prob = 0.30 if not goava else 0.54
-            for i in range(n):
-                max_j=min(n,i+9)
-                for j in range(i+1,max_j):
-                    q=self._rng(f"link:segment:{i}:{j}")
-                    compat = _link_score(i, j)
-                    # Congruence is a gate, not decoration: incompatible Z-step
-                    # phases are broken before geometric drawing is considered.
-                    if not _z_congruent(i, j):
-                        continue
-                    if q > seg_prob * (0.55 + 0.45 * compat):
-                        continue
-                    a=nodes[i]; b=nodes[j]
-                    bend=(self._rng(f"link:bend:{i}:{j}")-.5)*R*.055
-                    mx=(a[0]+b[0])*.5; my=(a[1]+b[1])*.5+bend
-                    hue=(a[3]+b[3])*.5
-                    alpha=26+int(32*self._rng(f"link:alpha:{i}:{j}"))
-                    if goava: alpha += 18
-                    p.setPen(QPen(QColor.fromHsv(int(hue)%360,155,235,min(110,alpha)),
-                                  1 if q>.62 else 2))
-                    p.drawLine(QPointF(a[0],a[1]),QPointF(mx,my))
-                    if self._rng(f"link:tail:{i}:{j}") > .38:
-                        p.drawLine(QPointF(mx,my),QPointF(b[0],b[1]))
-            # Volumetric faces: likelihood is distance/depth weighted so some
-            # connections become visible surfaces instead of a wireframe.
-            face_prob = 0.26 if not goava else 0.52
-            for i in range(n):
-                for j in range(i+1,min(n,i+6)):
-                    for k in range(j+1,min(n,j+5)):
-                        q=self._rng(f"link:face:{i}:{j}:{k}")
-                        congr = (_z_congruent(i, j) and _z_congruent(j, k) and _z_congruent(i, k))
-                        if not congr:
-                            continue
-                        compat = (_link_score(i, j) + _link_score(j, k) + _link_score(i, k)) / 3.0
-                        if q > face_prob * (0.52 + 0.48 * compat):
-                            continue
-                        a,b,c=nodes[i],nodes[j],nodes[k]
-                        area=abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))
-                        if area < 7.0 or area > R*R*.42:
-                            continue
-                        hue=(a[3]+b[3]+c[3])/3.0
-                        alpha=(22+int(25*self._rng(f"link:facealpha:{i}:{j}:{k}")))
-                        if goava: alpha += 18
-                        col=QColor.fromHsv(int(hue)%360,130+int(70*self._rng(f"link:s:{i}:{j}:{k}")),
-                                            150+int(85*self._rng(f"link:v:{i}:{j}:{k}")),min(92,alpha))
-                        p.setPen(Qt.PenStyle.NoPen); p.setBrush(col)
-                        p.drawPolygon(QPolygonF([QPointF(a[0],a[1]),QPointF(b[0],b[1]),QPointF(c[0],c[1])]))
-                        # A small probability of a fourth point creates a
-                        # faceted tetra-like silhouette rather than only triangles.
-                        if n > 4 and self._rng(f"link:quad:{i}:{j}:{k}") > .72:
-                            m=(k+1+int(self._rng(f"link:qidx:{i}:{j}:{k}")*max(1,n-k-1)))%n
-                            d=nodes[m]
-                            p.setBrush(QColor.fromHsv(int((hue+28)%360),135,205,min(60,alpha)))
-                            p.drawPolygon(QPolygonF([QPointF(a[0],a[1]),QPointF(b[0],b[1]),QPointF(d[0],d[1]),QPointF(c[0],c[1])]))
-
-        def _draw_streamed_chunks(self, p, world_project, project, cx, cy, R):
-            """Draw LOD chunks from the multithreaded streamer (CPU-cheap)."""
-            g = self.game
-            chunks = getattr(g, "_visible_chunks", None) or []
-            if not chunks:
-                return
-            # Cap draw budget so far field never dominates a frame
-            budget = 80
-            drawn = 0
-            for ch in chunks:
-                if drawn >= budget:
-                    break
-                lod = int(ch.get("lod", 2))
-                if lod >= 2:
-                    # Far: single residual billboard
-                    hx, hy, hsz = world_project(ch["base_x"], ch["base_z"], 0.0, 0.6 + 0.8 * float(ch.get("elev", 0.5)))
-                    col = QColor.fromHsv(int(ch.get("hue", 180)) % 360, 60, 160, 40)
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(col)
-                    p.drawEllipse(QPointF(hx, hy), max(1.0, hsz * 0.15), max(1.0, hsz * 0.1))
-                    drawn += 1
-                    continue
-                for prop in ch.get("props") or []:
-                    if drawn >= budget:
-                        break
-                    px, pz = float(prop["x"]), float(prop["z"])
-                    sc = float(prop.get("scale", 1.0))
-                    hue = float(prop.get("hue", 180))
-                    kind = str(prop.get("kind", "rock"))
-                    x, y, sz = world_project(px, pz, 0.0, 0.7 + 0.5 * sc)
-                    if kind == "silhouette":
-                        p.setPen(Qt.PenStyle.NoPen)
-                        p.setBrush(QColor.fromHsv(int(hue) % 360, 50, 120, 70))
-                        p.drawEllipse(QPointF(x, y), max(2.0, sz * 0.35 * sc), max(1.5, sz * 0.2 * sc))
-                    else:
-                        try:
-                            self._draw_model(p, x, y, max(4.0, sz * sc), hue, kind, 200)
-                        except Exception:
-                            p.setBrush(QColor.fromHsv(int(hue) % 360, 140, 200, 180))
-                            p.setPen(Qt.PenStyle.NoPen)
-                            p.drawEllipse(QPointF(x, y), max(2.0, sz * 0.25), max(2.0, sz * 0.25))
-                    drawn += 1
-
-        def _draw_textured_building(self, p, x, y, size, hue, owned=False):
-            """WoW-scale house: O(1) filled polys + deterministic window grid.
-            No image assets, no per-pixel loops — pure geometry from seed RNG.
-            """
-            s = max(8.0, float(size))
-            body = QColor.fromHsv(int(hue) % 360, 120 + int(40 * self._rng("home:sat")),
-                                 140 + int(60 * self._rng("home:val")), 230)
-            roof = QColor.fromHsv(int(hue + 30) % 360, 160, 100 + int(40 * self._rng("home:roof")), 240)
-            trim = QColor.fromHsv(int(hue + 50) % 360, 80, 220, 250)
-            # Body
-            p.setPen(QPen(trim, 1))
-            p.setBrush(body)
-            p.drawRect(QRectF(x - s * 0.75, y - s * 0.85, s * 1.5, s * 1.1))
-            # Roof triangle
-            p.setBrush(roof)
-            p.drawPolygon(QPolygonF([
-                QPointF(x - s * 0.85, y - s * 0.85),
-                QPointF(x + s * 0.85, y - s * 0.85),
-                QPointF(x, y - s * 1.45),
-            ]))
-            # Window grid (deterministic 2x2) — reads as texture without cost
-            win = QColor.fromHsv(45, 40, 240 if owned else 160, 200)
-            p.setBrush(win)
-            p.setPen(QPen(trim, 1))
-            for wi in range(2):
-                for wj in range(2):
-                    wx = x - s * 0.35 + wi * s * 0.45
-                    wy = y - s * 0.55 + wj * s * 0.35
-                    p.drawRect(QRectF(wx, wy, s * 0.22, s * 0.2))
-            # Door
-            door = QColor.fromHsv(int(hue + 80) % 360, 140, 90, 240)
-            p.setBrush(door)
-            p.drawRect(QRectF(x - s * 0.12, y + s * 0.05, s * 0.24, s * 0.35))
-            # Owned flag
-            if owned:
-                p.setPen(QPen(QColor(255, 220, 80, 240), 2))
-                p.setBrush(QColor(255, 200, 40, 180))
-                p.drawEllipse(QPointF(x + s * 0.55, y - s * 1.2), s * 0.12, s * 0.12)
-
-        def _draw_model(self, p, x, y, size, hue, kind="orb", alpha=230):
-            # Small procedural meshes: pyramid, crystal, tree, rock, beacon.
-            col = QColor.fromHsv(int(hue) % 360, 180, 235, alpha)
-            dark = QColor.fromHsv(int(hue + 25) % 360, 180, 100, alpha)
-            p.setPen(QPen(dark, 1))
-            p.setBrush(col)
-            s = max(3.0, float(size))
-            if kind != "character":
-                try: s *= ObjectScaleRule.factor(self.seed, kind, f"{round(x,1)}:{round(y,1)}")
-                except Exception: pass
-            # GOAVA-style overlapping translucent micro-faces on every asset.
-            # They deliberately overlap the base silhouette instead of replacing
-            # it, restoring the faceted visual language without external art.
-            for fi in range(4):
-                fq=self._rng(f"model:{kind}:{round(x,1)}:{round(y,1)}:{fi}")
-                ang=fi*math.tau/4.0 + fq*math.tau
-                rr=s*(0.22+0.25*self._rng(f"model:r:{kind}:{fi}"))
-                qx=x+math.cos(ang)*rr; qy=y+math.sin(ang)*rr
-                pts=[QPointF(x,y), QPointF(qx+math.cos(ang+0.9)*s*.55,qy+math.sin(ang+0.9)*s*.55),
-                     QPointF(qx+math.cos(ang-0.9)*s*.45,qy+math.sin(ang-0.9)*s*.45)]
-                fc=QColor.fromHsv(int(hue+fi*37)%360,175,235,max(18,min(65,int(alpha*.22))))
-                p.setPen(Qt.PenStyle.NoPen); p.setBrush(fc); p.drawPolygon(QPolygonF(pts))
-            p.setPen(QPen(dark, 1))
-            p.setBrush(col)
-            if kind in ("crystal", "sigil", "beacon"):
-                pts = [QPointF(x, y-s), QPointF(x+s*.55, y), QPointF(x, y+s), QPointF(x-s*.55, y)]
-                p.drawPolygon(pts)
-                p.setBrush(dark)
-                p.drawPolygon([QPointF(x, y-s), QPointF(x+s*.55, y), QPointF(x, y+s*.18)])
-            elif kind in ("tree", "character"):
-                if kind == "tree":
-                    p.drawRect(int(x-s*.12), int(y), max(2,int(s*.24)), max(3,int(s*.8)))
-                    p.drawEllipse(QPointF(x, y-s*.55), s*.62, s*.62)
-                    p.setBrush(QColor.fromHsv(int(hue+80)%360, 150, 220, alpha))
-                    p.drawEllipse(QPointF(x-s*.22, y-s*.72), s*.25, s*.25)
-                    p.drawEllipse(QPointF(x+s*.22, y-s*.72), s*.25, s*.25)
-                else:
-                    # Generative avatar: silhouette, crest, garment and tiny optional
-                    # face accents vary by seed. Avoid the old oversized fixed eyes.
-                    variant=int(self._rng(f"avatar:{self.seed}:{round(x,1)}:{round(y,1)}")*7.0)%7
-                    p.drawEllipse(QPointF(x, y-s*.46), s*.48, s*.58)
-                    p.drawPolygon([QPointF(x-s*.42,y-s*.02),QPointF(x+s*.42,y-s*.02),QPointF(x+s*.34,y+s*.78),QPointF(x-s*.34,y+s*.78)])
-                    p.setBrush(QColor.fromHsv(int(hue+55+variant*19)%360, 145, 220, alpha))
-                    if variant % 3 == 0:
-                        p.drawPolygon([QPointF(x,y-s*1.02),QPointF(x-s*.22,y-s*.52),QPointF(x+s*.22,y-s*.52)])
-                    elif variant % 3 == 1:
-                        p.drawEllipse(QPointF(x,y-s*.96),s*.18,s*.24)
-                    else:
-                        p.drawRect(int(x-s*.06),int(y-s*1.03),max(2,int(s*.12)),max(2,int(s*.34)))
-                    # Identity is carried by silhouette/garment/crest.  The
-                    # face is intentionally de-emphasized; the avatar should
-                    # read as a character in the world, not a pair of eyes.
-                    if variant % 3 == 0:
-                        p.setPen(QPen(QColor.fromHsv(int(hue+25)%360,120,180,alpha), max(1,int(s*.055))))
-                        p.drawLine(QPointF(x-s*.14,y-s*.46),QPointF(x+s*.14,y-s*.46))
-                    elif variant % 3 == 1:
-                        p.setBrush(QColor.fromHsv(int(hue+95)%360,135,210,alpha))
-                        p.drawEllipse(QPointF(x-s*.27,y-s*.49),s*.09,s*.05)
-                        p.drawEllipse(QPointF(x+s*.27,y-s*.49),s*.09,s*.05)
-                    else:
-                        p.setPen(QPen(QColor.fromHsv(int(hue+25)%360,100,160,alpha), max(1,int(s*.04))))
-                        p.drawLine(QPointF(x-s*.09,y-s*.42),QPointF(x+s*.09,y-s*.42))
-            # Experience-driven player decoration; the population average is a soft readability prior.
-            if kind == "character":
+            def clock(p=player):
                 try:
-                    deco=self.game.character.visual(self.game, variant); dens=float(deco.get("density",0.0)); pop=float(deco.get("population_average",.5)); da=int((hue+70+110*pop)%360)
-                    if dens>.08:
-                        p.setBrush(QColor.fromHsv(da,160,245,max(40,int(alpha*.85))))
-                        p.drawPolygon([QPointF(x-s*.55,y+s*.28),QPointF(x-s*.82,y+s*.55),QPointF(x-s*.18,y+s*.42)])
-                        p.drawPolygon([QPointF(x+s*.55,y+s*.28),QPointF(x+s*.82,y+s*.55),QPointF(x+s*.18,y+s*.42)])
-                    if dens>.35:
-                        p.setBrush(QColor.fromHsv((da+45)%360,130,250,max(35,int(alpha*.55)))); p.drawEllipse(QPointF(x,y-s*.98),s*.13,s*.13)
-                    if dens>.62:
-                        p.setPen(QPen(QColor.fromHsv((da+90)%360,150,250,alpha),1)); p.drawEllipse(QPointF(x,y+s*.35),s*.70,s*.20)
-                except Exception: pass
-            elif kind == "rock":
-                p.drawPolygon([QPointF(x-s,y+s*.35), QPointF(x-s*.55,y-s*.55), QPointF(x+s*.2,y-s*.8), QPointF(x+s,y+s*.15), QPointF(x+s*.35,y+s*.65)])
-            else:
-                p.drawEllipse(QPointF(x, y), s, s)
-                p.setBrush(dark)
-                p.drawEllipse(QPointF(x-s*.3, y-s*.3), s*.3, s*.3)
+                    return max(0.0, float(p.position()) / 1000.0)
+                except Exception:
+                    return float(getattr(game, "t", 0.0) or 0.0)
 
-        def _draw_ground(self, p, project, R, cx, cy):
-            # 3D ground grid / horizon establishes depth and Y as the vertical axis.
-            tx = QColor(self.game.id.get("ui_palette", {}).get("text", "#e8f0ff"))
-            tx.setAlpha(24)
-            p.setPen(QPen(tx, 1))
-            for z in (0.5, 1.0, 1.5, 2.0, 3.0, 4.0):
-                last = None
-                for i in range(25):
-                    xw = -4.0 + i * 8.0 / 24.0
-                    yaw = math.atan2(z, max(0.001, xw))
-                    rr = math.hypot(xw, z)
-                    x, y, _ = project(yaw, rr, 0.0, 1.0)
-                    if last is not None:
-                        p.drawLine(QPointF(last[0], last[1]), QPointF(x, y))
-                    last = (x,y)
-            for xw in (-3,-2,-1,0,1,2,3):
-                last=None
-                for z in (0.35,0.6,1.0,1.6,2.5,4.0):
-                    yaw=math.atan2(z,xw if abs(xw)>1e-5 else 1e-5)
-                    rr=math.hypot(xw,z)
-                    x,y,_=project(yaw,rr,0.0,1.0)
-                    if last is not None: p.drawLine(QPointF(last[0],last[1]),QPointF(x,y))
-                    last=(x,y)
+            def work():
+                try:
+                    import audio_features as _af
+                    tr = _af.load_track(wav, fps=30.0)
+                    if tr is not None and hasattr(game, "set_music_track"):
+                        game.set_music_track(tr, clock)
+                except Exception as exc:
+                    print(f"[game] music features unavailable: {exc}")
+            import threading
+            threading.Thread(target=work, name="game-music-features", daemon=True).start()
 
-        def draw(self, p, project, cx, cy, R):
-            g = self.game
-            topo = str(g.id.get("topology") or "open_world")
-            temporal = getattr(g, "temporal_seed", None)
-            if temporal is not None:
-                temporal.update(float(getattr(g, "t", 0.0)))
-                # Time-expression is a subtle visual phase, never a replacement
-                # for player camera control.
-                self.phase += 0.008 + 0.006 * temporal.intensity
-            else:
-                self.phase += 0.01
-            pal = g.id.get("ui_palette", {})
-            tx = QColor(pal.get("text", "#e8f0ff"))
-            ac = QColor(pal.get("accent", "#3fa7ff"))
-            # Sky bands: deterministic 3D environment backdrop.
-            bg = QColor(pal.get("bg", "#0b1020"))
-            p.fillRect(0, 0, int(p.viewport().width()), int(p.viewport().height()), bg)
-            horizon = int(cy + R * 0.12)
-            temporal_h = temporal.field('sky_hue', getattr(g,'t',0.0), amplitude=1.0) if temporal else 0.5
-            sky_shift = int(42.0 * (temporal_h - 0.5))
-            sky = QColor.fromHsv((self.seed * 17 + sky_shift) % 360, 92, 78, 255)
-            grad = QLinearGradient(0, 0, 0, max(1, horizon))
-            grad.setColorAt(0.0, QColor.fromHsv((self.seed * 17 + sky_shift) % 360, 105, 48, 255))
-            grad.setColorAt(0.55, sky)
-            grad.setColorAt(1.0, QColor.fromHsv((self.seed * 17 + 38 + sky_shift) % 360, 115, 62, 255))
-            p.fillRect(0, 0, int(p.viewport().width()), horizon, grad)
-            # Layered atmospheric texture, not a pair of flat rectangles.
-            for j in range(28):
-                q = self._rng(f"sky:{j}")
-                sx = q * p.viewport().width()
-                sy = (0.12 + 0.72*self._rng(f"sky:y:{j}")) * horizon
-                rr = 3 + 22*self._rng(f"sky:r:{j}")
-                cc = QColor.fromHsv((int(210 + 90*self._rng(f"sky:h:{j}")) % 360), 55, 175, 18 + int(28*self._rng(f"sky:a:{j}")))
-                p.setPen(Qt.PenStyle.NoPen); p.setBrush(cc); p.drawEllipse(QPointF(sx,sy),rr,rr*0.45)
-            self._draw_ground(p, project, R, cx, cy)
-            # True connected layered terrain topology.
-            self._draw_layered_terrain(p, project, cx, cy, R)
-
-            # Height-aware terrain quilt: overlapping irregular polygons create
-            # actual land masses rather than a flat rectangle/grid.
-            tw, th = p.viewport().width(), p.viewport().height()
-            for j in range(34):
-                q=self._rng(f"land:{j}")
-                ang=(q*2.0-1.0)*1.55
-                dist=0.75+6.5*self._rng(f"land:d:{j}")
-                depth=0.55+1.2*self._rng(f"land:z:{j}")
-                x,y,sz=project(ang,dist,0.0,depth)
-                n=6+int(self._rng(f"land:n:{j}")*4)
-                pts=[]
-                for k in range(n):
-                    aa=k*math.tau/n
-                    rr=sz*(1.0+0.38*self._rng(f"land:r:{j}:{k}"))
-                    lift=sz*0.22*(self._rng(f"land:h:{j}:{k}")-0.5)
-                    pts.append(QPointF(x+math.cos(aa)*rr, y+math.sin(aa)*rr*0.42+lift))
-                hue=int((self.seed*17+90*self._rng(f"land:hue:{j}"))%360)
-                c=QColor.fromHsv(hue,95+int(55*self._rng(f"land:s:{j}")),95+int(75*self._rng(f"land:v:{j}")),85)
-                p.setPen(QPen(QColor.fromHsv(hue,120,190,45),1)); p.setBrush(c); p.drawPolygon(QPolygonF(pts))
-                # clipped micro-facets over the land mass
-                p.save(); path=QPainterPath(); path.addPolygon(QPolygonF(pts)); p.setClipPath(path)
-                self._draw_texture_facets(p,x,y,sz*1.2,sz*.65,f"landtex:{j}","terrain",95); p.restore()
-
-            # Broad faceted terrain sheets create the continuous textured floor.
-            for j in range(48):
-                q = self._rng(f"terrain:{j}")
-                ang = (q*2.0-1.0) * 1.35
-                dist = 0.9 + 5.2*self._rng(f"terrain:d:{j}")
-                x,y,sz = project(ang, dist, 0.0, 0.8 + 0.8*self._rng(f"terrain:z:{j}"))
-                self._draw_texture_facets(p, x, y+sz*0.6, sz*2.6, sz*1.2, f"terrain:{j}", "terrain", 52)
-
-            # Deterministic environmental set: large readable 3D landmarks,
-            # generated directly from the world seed. These are independent of
-            # the old radial UI markers so the open world reads as a place.
-            def world_project(wx, wz, wy=0.0, depth=1.0):
-                dx = float(wx) - float(getattr(g, "player_x", 0.0))
-                dz = float(wz) - float(getattr(g, "player_z", 0.0))
-                rr = math.hypot(dx, dz)
-                if rr < 1e-5:
-                    aa = float(getattr(g, "steer", 0.0))
-                    rr = 1e-5
-                else:
-                    aa = math.atan2(dz, dx)
-                return project(aa, rr, wy, depth)
-
-            # Infinite-feeling deterministic streaming world.  Geometry is
-            # generated from integer chunk coordinates, so moving never reaches
-            # an authored boundary and the same seed always produces the same
-            # landscape.  Only nearby chunks are presented each frame.
-            env = []
-            px = float(getattr(g, "player_x", 0.0))
-            pz = float(getattr(g, "player_z", 0.0))
-            chunk_size = 12.0
-            ccx = math.floor(px / chunk_size)
-            ccz = math.floor(pz / chunk_size)
-            for gx in range(int(ccx) - 2, int(ccx) + 3):
-                for gz in range(int(ccz) - 2, int(ccz) + 3):
-                    for j in range(18):
-                        tag = f"chunk:{gx}:{gz}:{j}"
-                        rx = self._rng(tag + ":x")
-                        rz = self._rng(tag + ":z")
-                        ex = (gx + rx) * chunk_size
-                        ez = (gz + rz) * chunk_size
-                        # Keep the immediate player area readable.
-                        if math.hypot(ex - px, ez - pz) < 1.8:
-                            continue
-                        et = int(self._rng(tag + ":type") * 8.0) % 8
-                        env.append((ex, ez, et, self._rng(tag + ":scale")))
-            env.sort(key=lambda q: -(math.hypot(q[0] - px, q[1] - pz)))
-            for ex, ez, et, escale in env:
-                x, y, sz = world_project(ex, ez, 0.0, 1.0)
-                sz *= 0.72 + 0.72 * float(escale)
-                if x < -120 or x > self.width if hasattr(self, "width") else False:
-                    pass
-                hue = 35 + et * 55
-                if et == 0:
-                    # tree: trunk + canopy with ground shadow
-                    p.setPen(QPen(QColor(30, 22, 18, 230), 1))
-                    p.setBrush(QColor(100, 70, 40, 230))
-                    p.drawRect(QRectF(x-sz*.12, y-sz*.15, sz*.24, sz*1.0))
-                    p.setBrush(QColor.fromHsv(hue, 170, 190, 235))
-                    p.drawEllipse(QPointF(x, y-sz*.65), sz*.72, sz*.62)
-                elif et == 1:
-                    self._draw_model(p, x, y, sz*1.6, hue, "rock", 235)
-                elif et == 2:
-                    # building/tower silhouette
-                    p.setPen(QPen(QColor(40,45,60,240), 2))
-                    p.setBrush(QColor.fromHsv(hue, 100, 150, 240))
-                    p.drawPolygon([QPointF(x-sz, y+sz*.5), QPointF(x-sz*.75,y-sz*1.0), QPointF(x+sz*.55,y-sz*1.0), QPointF(x+sz,y+sz*.5)])
-                    p.setBrush(QColor(230,210,120,230))
-                    for wy in (-.55,-.1,.35): p.drawRect(QRectF(x-sz*.45, y+sz*wy, sz*.22, sz*.16))
-                elif et == 3:
-                    # crystal cluster
-                    for j in range(3): self._draw_model(p, x+(j-1)*sz*.45, y-j*sz*.12, sz*(.75+.15*j), hue+j*25, "crystal", 230)
-                elif et == 4:
-                    # camp / market cluster
-                    p.setPen(QPen(QColor(55,38,28,235), 1))
-                    p.setBrush(QColor(125,82,48,235))
-                    p.drawPolygon([QPointF(x-sz*.8,y+sz*.45), QPointF(x,y-sz*.35), QPointF(x+sz*.8,y+sz*.45)])
-                    p.setBrush(QColor(210,175,90,220))
-                    p.drawEllipse(QPointF(x,y+sz*.15), sz*.16, sz*.16)
-                elif et == 5:
-                    # bridge / road marker
-                    p.setPen(QPen(QColor(95,86,70,230), max(2,int(sz*.12))))
-                    p.drawLine(QPointF(x-sz*1.1,y+sz*.45), QPointF(x+sz*1.1,y+sz*.45))
-                    p.setPen(QPen(QColor(170,145,90,180), 1))
-                    p.drawLine(QPointF(x-sz*.8,y), QPointF(x+sz*.8,y))
-                elif et == 6:
-                    # large ancient monolith
-                    p.setPen(QPen(QColor(42,48,62,245), 2))
-                    p.setBrush(QColor(72,78,95,240))
-                    p.drawPolygon([QPointF(x-sz*.55,y+sz*.65), QPointF(x-sz*.42,y-sz*1.2), QPointF(x+sz*.35,y-sz*.95), QPointF(x+sz*.58,y+sz*.65)])
-                    p.setBrush(QColor.fromHsv((hue+180)%360,130,220,220))
-                    p.drawEllipse(QPointF(x,y-sz*.3), sz*.16, sz*.16)
-                else:
-                    # beacon/portal landmark
-                    self._draw_model(p, x, y-sz*.25, sz*1.45, hue, "beacon", 235)
-                self._draw_texture_facets(p, x, y, max(4.0, sz*1.35), max(3.0, sz*0.95), f"{ex:.2f}:{ez:.2f}", ("crystal" if et == 3 else "foliage" if et == 0 else "ruin" if et in (2,6) else "terrain"), 78)
-
-            # Persistent home interface: absolute seed-derived location, so the
-            # same house UI remains in the same world-space place after chunk reload.
-            if getattr(g, "home", None) is not None:
-                hd = g.home.distance(g)
-                if hd <= 22.0:
-                    hx, hy, hsz = world_project(g.home.x, g.home.z, 0.0, 1.0)
-                    hsz *= 0.9
-                    try: hsz *= ObjectScaleRule.factor(self.seed, "building", "home")
-                    except Exception: pass
-                    hue = 155 + int(80 * self._rng("home:hue"))
-                    # Cheap procedural facade texture (WoW-scale: O(1) polys, no images)
-                    try:
-                        self._draw_textured_building(p, hx, hy, hsz, hue, owned=bool(g.home.owned))
-                    except Exception:
-                        self._draw_model(p, hx, hy-hsz*.25, max(7.0, hsz*1.5), hue, "beacon", 242)
-                        p.setPen(QPen(QColor.fromHsv(hue%360, 140, 235, 238), 2))
-                        p.setBrush(Qt.BrushStyle.NoBrush)
-                        p.drawRect(QRectF(hx-hsz*.75, hy-hsz*.9, hsz*1.5, hsz*1.15))
-                    p.setPen(QPen(QColor.fromHsv((hue+40)%360, 80, 245, 245), 1))
-                    label = "HOME UI · CLAIM" if not g.home.owned else "HOME · LEISURE"
-                    p.drawText(QPointF(hx-hsz*1.7, hy-hsz*1.1), label)
-                    if hd <= g.home.ui_radius:
-                        p.drawText(QPointF(hx-hsz*1.7, hy+hsz*.65), f"RIGHT CLICK · {hd:.1f}m")
-                        # Visible cursor affordance while in UI radius
-                        try: g._ui_cursor_wanted = True
-                        except Exception: pass
-                    else:
-                        try: g._ui_cursor_wanted = False
-                        except Exception: pass
-
-            # Streamed world chunks (LOD): near props, mid silhouettes, far dots
+        def _loop_status(self, st, player):
             try:
-                self._draw_streamed_chunks(p, world_project, project, cx, cy, R)
-            except Exception:
-                pass
-            # Volumetric Meum/GOAVA face network sits behind the solid props so
-            # the scene reads as connected 3-D geometry instead of a line grid.
-            self._draw_meum_mesh(p, project, cx, cy, R)
-            # Additional probabilistic linkage layer: deliberately independent
-            # of the regular grid so the scenograph reads as a volume.
-            self._draw_volumetric_linkages(p, project, cx, cy, R)
-
-            # Deterministic atmospheric motes and distant volumetric specks add
-            # depth without introducing frame-to-frame randomness.
-            for mi in range(34 if topo == "open_world" else 18):
-                q=self._rng(f"mote:{mi}")
-                a=q*math.tau
-                r=0.8+4.8*self._rng(f"mote:r:{mi}")
-                yy=-0.25+0.9*self._rng(f"mote:y:{mi}")
-                x,y,sz=project(a,r,yy,0.45+1.2*self._rng(f"mote:d:{mi}"))
-                mc=QColor.fromHsv(int(180+120*self._rng(f"mote:h:{mi}"))%360,90,225,
-                                  22+int(38*self._rng(f"mote:a:{mi}")))
-                p.setPen(Qt.PenStyle.NoPen); p.setBrush(mc)
-                p.drawEllipse(QPointF(x,y),max(1.0,sz*.28),max(1.0,sz*.28))
-
-            drawables=[]
-            # Fractal scene models.
-            for L in getattr(g.scene, "layers", []):
-                if not L.get("on", True): continue
-                drawables.append((float(L.get("dist",1.0)), "model", L))
-            # Characters / creatures / props from gameplay systems.
-            for n in getattr(g.npcs, "npcs", []): drawables.append((float(n.get("radius",1.0)), "npc", n))
-            for m in getattr(g.pve, "mobs", []):
-                if m.get("alive", True): drawables.append((float(m.get("radius",1.0)), "mob", m))
-            for k,(a,r,v) in enumerate(getattr(g.resources,"pos",[])):
-                if k not in getattr(g.resources,"taken",set()): drawables.append((float(r),"resource",(a,r,v,k)))
-            for k,(a,r) in enumerate(getattr(g.waypoints,"pos",[])):
-                if k not in getattr(g.waypoints,"hit",set()): drawables.append((float(r),"waypoint",(a,r,k)))
-            for a1,a2,r in getattr(g.portals,"gates",[]): drawables.append((float(r),"portal",(a1,a2,r)))
-
-            # Far-to-near painter ordering.
-            drawables.sort(key=lambda q:q[0], reverse=True)
-            for dist, typ, obj in drawables:
-                if typ == "model":
-                    a=float(obj.get("yaw",0.0)); r=float(obj.get("dist",1.0)); dep=float(obj.get("depth",1.0))
-                    x,y,sz=project(a,r,float(obj.get("pitch",0.0)),dep)
-                    hue=float(obj.get("hue",0.5))*360.0
-                    self._draw_model(p,x,y+sz*.25,max(4,sz*1.7),hue,obj.get("kind","orb"),190)
-                    # child mesh / fractal detail
-                    self._draw_model(p,x+sz*.55,y-sz*.35,max(2,sz*.55),hue+35,obj.get("kind","orb"),150)
-                elif typ == "npc":
-                    a=float(obj.get("angle",0)); r=float(obj.get("radius",1))
-                    x,y,sz=project(a,r,0.25,0.9); self._draw_model(p,x,y,sz*1.7,self._rng(obj.get("name"))*360,"character",245)
-                    p.setPen(QPen(tx,1)); p.drawText(int(x+sz),int(y-sz),str(obj.get("name","NPC"))[:12])
-                elif typ == "mob":
-                    a=float(obj.get("angle",0)); r=float(obj.get("radius",1)); x,y,sz=project(a,r,-0.1,1.0)
-                    self._draw_model(p,x,y,sz*1.25,10,"rock",230)
-                elif typ == "resource":
-                    a,r,v,k=obj; x,y,sz=project(a,r,0.05,0.8); self._draw_model(p,x,y,sz*1.15,125,"crystal",220)
-                elif typ == "waypoint":
-                    a,r,k=obj; x,y,sz=project(a,r,0.15,0.75); self._draw_model(p,x,y,sz*1.3,50,"beacon",235)
-                elif typ == "portal":
-                    a1,a2,r=obj; x,y,sz=project(a1,r,0.0,0.7); self._draw_model(p,x,y,sz*2.0,280,"beacon",220)
-
-            # Emergent rare objects: persistent consequences/anchors generated by events.
-            for o in getattr(g, 'world_events', None).rare_objects if getattr(g, 'world_events', None) else []:
-                xw,zw=float(o.get('x',0)),float(o.get('z',0)); ox,oy,os=world_project(xw,zw,0.0,0.86)
-                age=float(o.get('age',0)); pulse=.65+.35*math.sin(age*2.1)
-                kind=str(o.get('kind','rare'))
-                hue={'meteor_core':28,'sky_shard':195,'rift_seed':285,'ancient_relay':48,'hunt_totem':8}.get(kind,160)
-                p.setPen(QPen(QColor.fromHsv(int(hue)%360,170,245,190),max(1,int(os*.09))))
-                p.setBrush(QColor.fromHsv(int(hue)%360,150,225,int(95+55*pulse)))
-                poly=[]
-                for q in range(7):
-                    aa=math.tau*q/7.0 + .13*self._rng(f'rare:{o.get("id")}:a:{q}')
-                    rr=os*(.65+.45*self._rng(f'rare:{o.get("id")}:r:{q}'))
-                    poly.append(QPointF(ox+math.cos(aa)*rr, oy+math.sin(aa)*rr*.55))
-                p.drawPolygon(poly)
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                for q in range(3):
-                    p.drawEllipse(QPointF(ox,oy),max(2,os*(.18+.12*q)),max(2,os*(.08+.06*q)))
-
-            # Deterministic meteorite events: incoming trail + impact crater + ejecta facets.
-            for m in getattr(g, 'meteors', None).impacts if getattr(g, 'meteors', None) else []:
-                dx=m['x']-float(getattr(g,'player_x',0.0)); dz=m['z']-float(getattr(g,'player_z',0.0))
-                aa=math.atan2(dz,dx); rr=math.hypot(dx,dz); x,y,sz=world_project(m['x'],m['z'],0.0,0.82)
-                age=float(m['age']); life=float(m['life']); pulse=max(0.0,1.0-age/max(life,0.1))
-                # descending projectile path in screen space
-                tx=x-(0.9+1.5*pulse)*sz; ty=y-(3.0+5.0*pulse)*sz
-                p.setPen(QPen(QColor(255,190,80,90+int(110*pulse)), max(2,int(sz*.16))))
-                p.drawLine(QPointF(tx,ty),QPointF(x,y))
-                p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(255,95,35,130+int(80*pulse)))
-                p.drawEllipse(QPointF(tx,ty),max(2,sz*.32),max(2,sz*.32))
-                p.setBrush(QColor(55,42,35,110)); p.drawEllipse(QPointF(x,y+sz*.18),max(3,sz*m['radius']*.75),max(2,sz*m['radius']*.26))
-                for ej in range(7):
-                    ea=self._rng(f'eject:{m["window"]}:{ej}')*math.tau; er=(0.3+1.2*self._rng(f'eject:r:{m["window"]}:{ej}'))*sz*m['radius']
-                    ex=x+math.cos(ea)*er; ey=y+math.sin(ea)*er*.35
-                    p.setBrush(QColor.fromHsv(int(25+55*self._rng(f'eject:h:{m["window"]}:{ej}'))%360,170,220,75))
-                    p.drawEllipse(QPointF(ex,ey),max(1,sz*.08),max(1,sz*.05))
-
-            # Critical measures become audiovisual geometry.  Common measures use
-            # compact deterministic primitives; rarity > .50 deliberately bypasses
-            # the startup asset cache and synthesizes a fresh faceted asset for this
-            # frame/event bucket, so rare states feel born rather than retrieved.
-            try:
-                c=getattr(g,'critical',None)
-                if c is not None:
-                    cv=c.values
-                    center=(cx,cy-ps*.55) if 'ps' in locals() else (cx,cy-18)
-                    rings=(('survival',28),('possessions',125),('fortune',205),('relations',280),
-                           ('resonance',45),('curiosity',175),('influence',315),('memory',95),('strangeness',345))
-                    for ri,(name,hue) in enumerate(rings):
-                        val=float(cv.get(name,0.0)); rarity=c.rarity(name,g)
-                        if val<0.08 and ri>2: continue
-                        rad=10+ri*3+val*24
-                        alpha=28+int(70*val)
-                        p.setPen(QPen(QColor.fromHsv(hue,170,240,alpha),1 if ri>2 else 2))
-                        p.setBrush(Qt.BrushStyle.NoBrush)
-                        p.drawEllipse(QPointF(center[0],center[1]),rad,rad*.42)
-                        # Live generation for rare measures: no cache lookup.
-                        if rarity>0.5 and val>0.25:
-                            img=self._make_asset_texture(f"LIVE:{name}:{int(g.t*6)}:{round(val,3)}",48+ri*4,48+ri*4)
-                            p.save(); p.setOpacity(min(0.75,0.18+0.5*val))
-                            p.drawImage(QRectF(center[0]-rad*.35,center[1]-rad*.35,rad*.7,rad*.7),img); p.restore()
-                            for q in range(3):
-                                aa=float(g.t)*(0.4+0.07*ri)+q*math.tau/3
-                                rr=rad*(0.65+0.12*q)
-                                p.setPen(QPen(QColor.fromHsv((hue+55*q)%360,180,250,90),1))
-                                p.drawLine(QPointF(center[0]+math.cos(aa)*rr,center[1]+math.sin(aa)*rr*.42),QPointF(center[0]+math.cos(aa+.35)*rr*1.12,center[1]+math.sin(aa+.35)*rr*.42))
-            except Exception:
-                pass
-
-            # Player avatar: centered, with a 3D shadow and facing marker.
-            ps=max(7.0,8.0*math.sqrt(max(.35,float(getattr(g,"zoom",1.0)))))
-            p.setPen(QPen(QColor(0,0,0,130),2)); p.setBrush(QColor(0,0,0,100)); p.drawEllipse(QPointF(cx,cy+ps*.8),ps*1.2,ps*.35)
-            self._draw_model(p,cx,cy,ps*1.25,180,"character",255)
-
-        def ambient_audio(self, dt):
-            self._ambient_cd -= float(dt)
-            if self._ambient_cd > 0: return
-            self._ambient_cd = 1.75 + 2.0*self._rng("audio")
-            try:
-                g=self.game
-                # Existing LiveSFX system becomes the world soundscape: footsteps
-                # follow movement, while distant world events remain deterministic.
-                moving=abs(float(g.move.get("dx",0)))+abs(float(g.move.get("dz",0)))>1e-6
-                if moving: g.sfx.trigger("click",0.12)
-                elif self._rng(f"amb:{int(g.t*2)}") > 0.72: g.sfx.trigger("chime",0.08)
-                c=getattr(g,"critical",None)
-                if c is not None and c.events:
-                    ev=c.events[-1]
-                    if ev.get("live_asset") and self._rng(f"critical:amb:{int(g.t*2)}")>0.62:
-                        g.sfx.trigger("critical:rare",0.10+0.12*float(ev.get("value",0)))
+                if st == QMediaPlayer.MediaStatus.EndOfMedia:
+                    player.setPosition(0); player.play()
             except Exception: pass
+
+        def _frame(self, frame, key):
+            try:
+                if not frame or not frame.isValid(): return
+                img = frame.toImage()
+                if img.isNull(): return
+                img = img.copy()
+                if key == "carrier": self.carrier_image = img
+                else: self.instrument_images[str(key)] = img
+            except Exception: pass
+
+        def set_active(self, active):
+            """Suspend package-local media while the game is hidden/minimized.
+
+            Decoders are deliberately kept allocated so resume is cheap, but Qt is
+            not asked to decode/mix frames that cannot be seen or heard.
+            """
+            active = bool(active)
+            if active == self._active:
+                return
+            self._active = active
+            for player in list(self.players):
+                try:
+                    if active:
+                        player.play()
+                    else:
+                        player.pause()
+                except Exception:
+                    pass
+
+        def shutdown(self):
+            self._active = False
+            for player in list(self.players):
+                try:
+                    player.stop()
+                except Exception:
+                    pass
+
+        def _start(self):
+            # GROOVEBOX_R23R_MCC_MEDIA_CODEC_20261101: the real composition (MCC audio)
+            # is the game's music when the package carries it.
+            try:
+                comp = os.path.join(self.root, "media", "composition.mcc")
+                if os.path.isfile(comp) and len(self.audio_players) < self.max_audio:
+                    wav = os.path.join(self.root, "media", "composition.wav")
+                    if not os.path.isfile(wav):
+                        import sys as _sys
+                        if self.root not in _sys.path:
+                            _sys.path.insert(0, self.root)
+                        import mcc_media as _mm
+                        _mm.audio_to_wav(comp, wav)
+                    self._audio(wav, 1.0)
+                    self._bind_music_track(wav)
+            except Exception as _mcc_exc:
+                print(f"[game] composition audio unavailable: {_mcc_exc}")
+            car = dict(self.meta.get("carrier") or {})
+            cv = car.get("video_path")
+            ca = car.get("audio_path")
+            # One carrier video decoder; use its audio only when there is no
+            # dedicated carrier audio file, avoiding double playback.
+            if cv:
+                self._video(cv, "carrier", audio_gain=(self.carrier_gain if not ca else 0.0))
+            if ca:
+                self._audio(ca, self.carrier_gain)
+            for rec in list(self.meta.get("instruments") or []):
+                if not isinstance(rec, dict): continue
+                name = str(rec.get("name") or "instrument")
+                vp = rec.get("video_path") if rec.get("video_input_enabled", bool(rec.get("video_path"))) else ""
+                ap = rec.get("audio_path") if rec.get("audio_present", bool(rec.get("audio_path"))) else ""
+                if vp and len(self.video_players) < self.max_video:
+                    self._video(vp, name, audio_gain=(self.instrument_gain if not ap else 0.0))
+                if ap and len(self.audio_players) < self.max_audio:
+                    self._audio(ap, self.instrument_gain)
 
     class SceneViewport(QWidget):
         def __init__(self, game, parent=None):
@@ -8271,16 +7606,47 @@ if HAS_UI:
             self.game = game
             self.setMinimumSize(460, 460)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            self.setFocus()
+            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self._last_mouse = None
-            self._held_movement = set()
-            self._mouse_captured = False
-            self._pan_drag = False
-            self._pan_last = None
             self.setMouseTracking(True)
-            self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
-            self.world_renderer = ProceduralWorldRenderer(game)
+            self._locked = False          # GROOVEBOX_R23R_MOUSE_LOCK_20261101
+
+        # ---- mouse lock: click to capture, Esc/F2/right-click/focus loss releases ----
+        def lock_mouse(self):
+            if self._locked:
+                return
+            self._locked = True
+            self.setCursor(Qt.CursorShape.BlankCursor)
+            try:
+                self.grabMouse()
+            except Exception:
+                pass
+            self._recentre()
+
+        def unlock_mouse(self):
+            if not self._locked:
+                return
+            self._locked = False
+            try:
+                self.releaseMouse()
+            except Exception:
+                pass
+            self.unsetCursor()
+            self._last_mouse = None
+
+        def _recentre(self):
+            from PyQt6.QtGui import QCursor
+            from PyQt6.QtCore import QPoint
+            c = QPoint(self.width() // 2, self.height() // 2)
+            try:
+                QCursor.setPos(self.mapToGlobal(c))      # no-op on Wayland: deltas still work
+            except Exception:
+                pass
+            self._last_mouse = QPointF(c)
+
+        def focusOutEvent(self, e):
+            self.unlock_mouse()
+            super().focusOutEvent(e)
 
         def _cell_at(self, pos):
             w, h = self.width(), self.height()
@@ -8295,227 +7661,113 @@ if HAS_UI:
                 return r, c
             return None
 
-        def _apply_held_movement(self):
-            g = self.game
-            held = self._held_movement
-            dx = (1.0 if "D" in held else 0.0) - (1.0 if "A" in held else 0.0)
-            dz = (1.0 if "W" in held else 0.0) - (1.0 if "S" in held else 0.0)
-            dy = (1.0 if "UP" in held else 0.0) - (1.0 if "DOWN" in held else 0.0)
-            g._held_movement = {"dx": dx, "dy": dy, "dz": dz}
-            g.move["dx"] = dx
-            g.move["dy"] = dy
-            g.move["dz"] = dz
-
-        def keyPressEvent(self, e):
-            k = e.key()
-            # Always reclaim focus so WASD works after clicking the side panel.
-            if k in (Qt.Key.Key_W, Qt.Key.Key_A, Qt.Key.Key_S, Qt.Key.Key_D,
-                     Qt.Key.Key_Space, Qt.Key.Key_Control):
-                try:
-                    self.setFocus(Qt.FocusReason.OtherFocusReason)
-                except Exception:
-                    pass
-            if k in (Qt.Key.Key_W, Qt.Key.Key_A, Qt.Key.Key_S, Qt.Key.Key_D):
-                self._held_movement.add({Qt.Key.Key_W:"W", Qt.Key.Key_A:"A", Qt.Key.Key_S:"S", Qt.Key.Key_D:"D"}[k])
-                self._apply_held_movement()
-                e.accept()
-                return
-            # GAME_TABS_2026: keyboard-first navigation keeps the gameplay
-            # panes connected without sacrificing the movement viewport.
-            # Q is intentionally reserved for the player's quest log now; E
-            # remains the compact tool-cycle shortcut.
-            tab_keys = {
-                Qt.Key.Key_Q: "QUESTS",
-                Qt.Key.Key_J: "JOURNAL",
-                Qt.Key.Key_I: "INVENTORY",
-                Qt.Key.Key_K: "SKILLS",
-                Qt.Key.Key_L: "SERVER",
-                Qt.Key.Key_B: "CRAFTING",
-                Qt.Key.Key_G: "GAMEPLAY",
-                Qt.Key.Key_N: "NPC LIFE",
-            }
-            if k in tab_keys:
-                try:
-                    w = self.window()
-                    if hasattr(w, "show_game_tab"):
-                        w.show_game_tab(tab_keys[k])
-                        e.accept(); return
-                except Exception:
-                    pass
-            if k == Qt.Key.Key_H:
-                try:
-                    w = self.window()
-                    if hasattr(w, "panel"):
-                        w.show_game_tab("CLOSET")
-                        e.accept(); return
-                except Exception:
-                    pass
-            if k == Qt.Key.Key_E:
-                self.game.cycle_tool(1); e.accept(); return
-            if k == Qt.Key.Key_Space:
-                self._held_movement.add("UP")
-                self._apply_held_movement()
-                e.accept()
-                return
-            if k in (Qt.Key.Key_Control, Qt.Key.Key_C):
-                self._held_movement.add("DOWN")
-                self._apply_held_movement()
-                e.accept()
-                return
-            super().keyPressEvent(e)
-
-        def keyReleaseEvent(self, e):
-            k = e.key()
-            if k in (Qt.Key.Key_W, Qt.Key.Key_A, Qt.Key.Key_S, Qt.Key.Key_D):
-                self._held_movement.discard({Qt.Key.Key_W:"W", Qt.Key.Key_A:"A", Qt.Key.Key_S:"S", Qt.Key.Key_D:"D"}[k])
-                self._apply_held_movement()
-                e.accept()
-                return
-            if k == Qt.Key.Key_Space:
-                self._held_movement.discard("UP"); self._apply_held_movement(); e.accept(); return
-            if k in (Qt.Key.Key_Control, Qt.Key.Key_C):
-                self._held_movement.discard("DOWN"); self._apply_held_movement(); e.accept(); return
-            super().keyReleaseEvent(e)
-
-        def _release_mouse_and_input(self):
-            """ESC/menu safety: release OS cursor capture and clear held movement.
-
-            The menu must always be usable without a hidden/recentered cursor.
-            Re-entry is explicit: left click captures mouse-look again.
-            """
-            self._held_movement.clear()
-            try:
-                self.game._held_movement = {"dx": 0.0, "dy": 0.0, "dz": 0.0}
-                self.game.move["dx"] = 0.0
-                self.game.move["dy"] = 0.0
-                self.game.move["dz"] = 0.0
-            except Exception:
-                pass
-            self._pan_drag = False
-            self._pan_last = None
-            self._mouse_captured = False
-            self.unsetCursor()
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-            self._last_mouse = None
-            try:
-                self.clearFocus()
-            except Exception:
-                pass
-            try:
-                QCursor.setPos(self.mapToGlobal(self.rect().center()))
-            except Exception:
-                pass
-
-        def _set_mouse_capture(self, enabled):
-            if not enabled:
-                self._release_mouse_and_input()
-                return
-            # Near home / menu / explicit UI request → keep the OS cursor visible
-            # so the player can aim at the house UI without a blank cursor.
-            ui_cursor = bool(getattr(self.game, "_ui_cursor_wanted", False))
-            try:
-                if getattr(self.game, "menu_open", False):
-                    ui_cursor = True
-                home = getattr(self.game, "home", None)
-                if home is not None and home.ui_nearby(self.game):
-                    ui_cursor = True
-            except Exception:
-                pass
-            self._mouse_captured = True
-            self.setMouseTracking(True)
-            if ui_cursor:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-            else:
-                self.setCursor(Qt.CursorShape.BlankCursor)
-                try:
-                    center = self.mapToGlobal(self.rect().center())
-                    QCursor.setPos(center)
-                    self._last_mouse = self.rect().center()
-                except Exception:
-                    self._last_mouse = None
-
         def mousePressEvent(self, e):
             g = self.game
-            self.setFocus(Qt.FocusReason.MouseFocusReason)
-            if e.button() == Qt.MouseButton.RightButton:
-                # Interacting with world UI always restores a visible cursor.
-                try:
-                    g._ui_cursor_wanted = True
-                    self.setCursor(Qt.CursorShape.ArrowCursor)
-                except Exception:
-                    pass
-                try:
-                    g.interact()
-                except Exception as _ix:
-                    try: g.push_status(f"[interact] {_ix}")
-                    except Exception: pass
-                try: g.sfx.trigger("click", 0.55)
-                except Exception: pass
-                self.update(); e.accept(); return
-            if e.button() == Qt.MouseButton.MiddleButton:
-                self._pan_drag = True; self._pan_last = e.position(); e.accept(); return
+            if getattr(g, "questionnaire", None):
+                return
+            if e.button() == Qt.MouseButton.RightButton and self._locked:
+                self.unlock_mouse(); self.update(); return
+            if e.button() == Qt.MouseButton.LeftButton and not self._locked and not getattr(g, "hotseat", {}).get("active"):
+                self.lock_mouse(); self.update(); return
             if e.button() == Qt.MouseButton.LeftButton:
-                try: g.fire_tool()
-                except Exception: pass
+                if getattr(g, "hotseat", {}).get("active") and hasattr(g, "chess"):
+                    sq = self._cell_at(e.position())
+                    if sq is not None:
+                        g.chess_click(sq)
+                        self.update()
+                        return
+                g.activate()
+                g.steer = max(-1.0, min(1.0, g.steer + 0.25))
+                g.sfx.trigger("click", 0.5)
                 self.update()
-                if not self._mouse_captured:
-                    self._set_mouse_capture(True)
-                e.accept(); return
             super().mousePressEvent(e)
 
         def mouseMoveEvent(self, e):
-            g=self.game; now=e.position()
-            if self._pan_drag and self._pan_last is not None:
-                dx=float(now.x()-self._pan_last.x()); dy=float(now.y()-self._pan_last.y())
-                g.camera_pan_x=max(-0.8,min(0.8,float(getattr(g,'camera_pan_x',0.0))+dx/max(1.0,self.width())*1.6))
-                g.camera_pan_y=max(-0.6,min(0.6,float(getattr(g,'camera_pan_y',0.0))+dy/max(1.0,self.height())*1.2))
-                self._pan_last=now; self.update(); e.accept(); return
-            if self._mouse_captured:
-                dx=float(now.x()-self._last_mouse.x()) if self._last_mouse is not None else 0.0
-                dy=float(now.y()-self._last_mouse.y()) if self._last_mouse is not None else 0.0
-                if abs(dx)+abs(dy)>0.0:
-                    g.aim_at(dyaw=dx*0.0018, dpitch=dy*0.0012)
-                    QCursor.setPos(self.mapToGlobal(self.rect().center()))
-                    self._last_mouse=self.rect().center()
-            else:
-                self._last_mouse=now
-            self.update(); super().mouseMoveEvent(e)
+            g = self.game
+            now = e.position()
+            if not self._locked:
+                # Unlocked: hovering never turns the view (that caused drift and
+                # jumps on re-entry); a held left button drag-looks instead.
+                if (e.buttons() & Qt.MouseButton.LeftButton) and self._last_mouse is not None:
+                    g.aim_at(dyaw=float(now.x() - self._last_mouse.x()) * 0.003,
+                             dpitch=float(now.y() - self._last_mouse.y()) * 0.002)
+                self._last_mouse = now
+                super().mouseMoveEvent(e)
+                return
+            if self._last_mouse is not None:
+                dx = float(now.x() - self._last_mouse.x())
+                dy = float(now.y() - self._last_mouse.y())
+                if abs(dx) < 250 and abs(dy) < 250:      # ignore warp echoes / re-entry jumps
+                    g.aim_at(dyaw=dx * 0.003, dpitch=dy * 0.002)
+            self._last_mouse = now
+            # Re-centre when the cursor drifts toward an edge.
+            if abs(now.x() - self.width() / 2) > self.width() / 4 or abs(now.y() - self.height() / 2) > self.height() / 4:
+                self._recentre()
+            self.update()
+            super().mouseMoveEvent(e)
 
-        def mouseReleaseEvent(self,e):
-            if e.button()==Qt.MouseButton.MiddleButton:
-                self._pan_drag=False; self._pan_last=None; e.accept(); return
+        def mouseReleaseEvent(self, e):
+            self._last_mouse = None
             super().mouseReleaseEvent(e)
 
         def wheelEvent(self, e):
             g = self.game
-            steps = float(e.angleDelta().y()) / 120.0
-            if abs(steps) > 0.0:
-                # Mouse wheel is real zoom.  Shift+wheel is the explicit camera-mode switch.
-                mods = e.modifiers()
-                if mods & Qt.KeyboardModifier.ShiftModifier:
-                    g.cycle_camera(direction=1 if steps > 0 else -1)
-                    try:
-                        g.push_status(f"CAMERA: {g.camera_mode_name()} (mode {int(g.camera_mode)})")
-                    except Exception:
-                        pass
-                else:
-                    # Positive wheel = zoom in; negative = zoom out.
-                    # FREE_2026: zoom is completely unrestricted.
-                    g.zoom = float(getattr(g, "zoom", 1.0)) * (1.12 ** steps)
-                    # Optical continuity: zooming far enough naturally enters
-                    # first-person; backing out restores third-person.
-                    if g.zoom >= 1.72 and int(getattr(g, "camera_mode", 0)) == 0:
-                        g.camera_mode = 1
-                        g.push_status("CAMERA: FIRST PERSON · close zoom")
-                    elif g.zoom <= 1.22 and int(getattr(g, "camera_mode", 0)) == 1:
-                        g.camera_mode = 0
-                        g.push_status("CAMERA: THIRD PERSON · zoomed out")
-                    try:
-                        g.push_status(f"ZOOM: {g.zoom:.2f}x")
-                    except Exception:
-                        pass
+            d = 1.0 if e.angleDelta().y() > 0 else -1.0
+            g.cycle_camera(direction=d)
+            try:
+                g.push_status(f"CAMERA: {g.camera_mode_name()} (mode {int(g.camera_mode)})")
+            except Exception:
+                pass
             self.update()
-            e.accept()
+            super().wheelEvent(e)
+
+        @staticmethod
+        def _bound_media_phase(name, t):
+            try:
+                h = int(hashlib.sha256(str(name or "carrier").encode("utf-8", "replace")).hexdigest()[:12], 16)
+                seed = (h % 1000003) / 1000003.0
+            except Exception:
+                seed = MEUM_NORM
+            return math.tau * seed + float(t or 0.0) * (0.23 if str(name) == "carrier" else 0.47)
+
+        def _draw_bound_media_fx(self, p, image, rect, t, name="carrier", carrier=False, opacity=0.5):
+            """Draw imported media through the same phase/geometry vocabulary
+            as native game graphics: drift, zoom, rotation/reflection, color
+            breathing and a light scan/lattice texture. No random state.
+            """
+            if image is None or image.isNull():
+                return
+            phase = self._bound_media_phase(name, t)
+            r = QRect(rect)
+            cx = r.center().x(); cy = r.center().y()
+            angle = math.sin(phase * 0.73) * (1.15 if carrier else 4.5)
+            zoom = 1.0 + (0.025 if carrier else 0.075) * (0.5 + 0.5 * math.sin(phase * 0.61))
+            dx = math.sin(phase * MEUM) * r.width() * (0.012 if carrier else 0.035)
+            dy = math.cos(phase * MEUM_INV) * r.height() * (0.008 if carrier else 0.025)
+            mirror = (not carrier and math.sin(phase * 0.37) < -0.35)
+            p.save()
+            p.setClipRect(r)
+            p.setOpacity(max(0.0, min(1.0, float(opacity))))
+            p.translate(cx + dx, cy + dy)
+            p.rotate(angle)
+            p.scale((-zoom if mirror else zoom), zoom)
+            target = QRect(int(-r.width()/2), int(-r.height()/2), int(r.width()), int(r.height()))
+            p.drawImage(target, image)
+            p.restore()
+
+            # Color breathing / scan texture is intentionally restrained on
+            # carrier and stronger on per-instrument material.
+            hue = int((180.0 + 150.0 * (0.5 + 0.5 * math.sin(phase))) % 360)
+            tint = QColor.fromHsv(hue, 90 if carrier else 145, 210, 22 if carrier else 38)
+            p.save(); p.setClipRect(r); p.fillRect(r, tint)
+            p.setOpacity(0.10 if carrier else 0.16)
+            p.setPen(QPen(QColor(255,255,255,80), 1))
+            step = max(5, int(r.height() * (0.012 if carrier else 0.022)))
+            off = int(abs(math.sin(phase)) * max(1, step-1))
+            y = r.top() + off
+            while y < r.bottom():
+                p.drawLine(r.left(), y, r.right(), y); y += step
+            p.restore()
 
         def _draw_chess(self, p, g):
             w, h = self.width(), self.height()
@@ -8525,7 +7777,7 @@ if HAS_UI:
             p.fillRect(self.rect(), QColor(g.id.get("ui_palette", {}).get("bg", "#0b1020")))
             light, dark = QColor("#efe6d5"), QColor("#9b6b43")
             sel = QColor("#ffe066")
-            piece_font = QFont("DejaVu Sans", max(10, int(cell * 0.55)))
+            piece_font = QFont("Arial", max(10, int(cell * 0.55)))
             last = g.chess.moves[-1] if g.chess.moves else None
             for r in range(8):
                 for c in range(8):
@@ -8548,7 +7800,7 @@ if HAS_UI:
                         p.setFont(piece_font)
                         p.drawText(rect, Qt.AlignmentFlag.AlignCenter, g.chess.glyph(pc))
             p.setPen(QColor("#e8f0ff"))
-            p.setFont(QFont("Sans", 11))
+            p.setFont(QFont("Arial", 11))
             if g.chess.result:
                 status = f"GAME OVER {g.chess.result}  —  /chess to close"
             else:
@@ -8559,423 +7811,661 @@ if HAS_UI:
             p.drawText(QRect(0, int(oy - 20), w, 18), Qt.AlignmentFlag.AlignCenter, status)
 
         def paintEvent(self, e):
+            # GAME_FPS_MENU_20261102: frame timing is measured every paint (two clock reads) but only shown in the ESC menu.
+            import time as _t
+            t0 = _t.perf_counter()
+            try:
+                self._paint_scene(e)
+            finally:
+                t1 = _t.perf_counter()
+                last = getattr(self, "_fps_last", None)
+                self._fps_last = t0
+                st = self.__dict__.setdefault("_fps_stats", {"ema_dt": 0.0, "ema_paint": 0.0, "worst": 0.0, "dts": []})
+                if last is not None and 0.0 < t0 - last < 1.0:
+                    dt = t0 - last
+                    st["ema_dt"] = dt if st["ema_dt"] == 0.0 else st["ema_dt"] * 0.9 + dt * 0.1
+                    st["dts"].append(dt)
+                    if len(st["dts"]) > 240:
+                        del st["dts"][:-240]
+                    st["worst"] = max(st["dts"])
+                pt = t1 - t0
+                st["ema_paint"] = pt if st["ema_paint"] == 0.0 else st["ema_paint"] * 0.9 + pt * 0.1
+
+        def fps_text(self):
+            st = getattr(self, "_fps_stats", None)
+            if not st or st["ema_dt"] <= 0.0:
+                return "FPS: measuring…"
+            return "FPS %.1f · frame %.1f ms (paint %.1f ms) · worst of last %d: %.1f ms" % (
+                1.0 / st["ema_dt"], st["ema_dt"] * 1000.0, st["ema_paint"] * 1000.0, len(st["dts"]), st["worst"] * 1000.0)
+
+        def _paint_scene(self, e):
             super().paintEvent(e)
             g = self.game
             if getattr(g, "hotseat", {}).get("active") and hasattr(g, "chess"):
+                if self.paintingActive():
+                    return
                 p = QPainter(self)
-                p.setRenderHint(QPainter.RenderHint.Antialiasing)
-                self._draw_chess(p, g)
+                try:
+                    if not p.isActive():
+                        return
+                    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    self._draw_chess(p, g)
+                    return
+                finally:
+                    if p.isActive():
+                        p.end()
+            if self.paintingActive():
                 return
             p = QPainter(self)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            pal = g.id.get("ui_palette", {})
-            bg = pal.get("bg", "#0b1020")
-            ac = pal.get("accent", "#3fa7ff")
-            dg = pal.get("danger", "#ff5f5f")
-            tx = pal.get("text", "#e8f0ff")
-            w, h = self.width(), self.height()
-            cx, cy = w / 2.0, h / 2.0
-            # Perspective: zoom (W/S) scales the world radius; pitch (mouse aim)
-            # lifts/lowers the view horizon — the fixed movement+aim contract.
-            # FREE_2026: zoom scales the view radius without artificial floor.
-            # Real case: zoom == 0 → identity scale (no division by zero).
-            _z = float(getattr(g, "zoom", 1.0))
-            if _z == 0.0:
-                _z = 1.0
-            R = min(w, h) * PHI_INV * abs(_z)
-            cy = cy - float(getattr(g, "pitch", 0.0)) * R * 0.35
-            p.fillRect(self.rect(), QColor(bg))
-            topo = str(g.id.get("topology") or "open_world")
-
-            _cam_mode = int(getattr(g, "camera_mode", 0) or 0)
-
-            def project(yaw, dist, pitch=0.0, depth=1.0):
-                # Canonical 3D camera projection. Object count never enters the
-                # camera transform; only the canonical view state does.
-                # Real case handling for zero depth / zero z / zero FOV:
-                #   depth == 0 → unit depth
-                #   z2 == 0   → orthographic fallback (inv = 1)
-                #   f == 0    → unit FOV scale
-                # Coefficients use only MEUM / PHI / 1/n forms.
-                if depth == 0.0:
-                    depth = 1.0
-                scale = 1.0 / (MEUM_NORM + PHI_INV * depth)
-                _fov = float(g.visual_view.get("fov_deg", 48.0))
-                if _cam_mode == 2:
-                    # 2D top-down orthographic.
-                    _f2 = math.tan(math.radians(_fov) * PHI_INV)
-                    if _f2 == 0.0:
-                        _s2 = scale * MEUM_NORM
-                    else:
-                        _s2 = scale * MEUM_NORM / abs(_f2)
-                    _wx = dist * vg_cos(yaw) - float(getattr(g, "player_x", 0.0))
-                    _wz = dist * vg_sin(yaw) - float(getattr(g, "player_z", 0.0))
-                    _x0 = _wx * _s2 * R * (MEUM_NORM + PHI_INV)
-                    _y0 = -_wz * _s2 * R * (MEUM_NORM + PHI_INV) - pitch * R * MEUM_NORM
-                    _sz2 = (MEUM + PHI + (MEUM - depth)) * scale
-                    if _sz2 < 0.0:
-                        _sz2 = -_sz2
-                    return cx + _x0, cy + _y0, _sz2
-                if _cam_mode == 1:
-                    # First person: pull the eye into the world and widen the lens.
-                    dist = dist - MEUM_NORM
-                    _fov = _fov + 26.0
-                _wx = dist * vg_cos(yaw) - float(getattr(g, "player_x", 0.0))
-                _wz = dist * vg_sin(yaw) - float(getattr(g, "player_z", 0.0))
-                ox = _wx * scale
-                oy = pitch * scale
-                oz = _wz * scale + 1.0
-                cyaw = float(getattr(g, "camera_yaw", 0.0))
-                cpit = float(getattr(g, "camera_pitch", 0.0))
-                croll = math.radians(float(g.visual_view.get("roll_deg",0.0)) + float(getattr(g, "camera_roll", 0.0)) * 57.29577951308232)
-                c, ss = vg_cos(cyaw), vg_sin(cyaw)
-                x1, z1 = ox*c - oz*ss, ox*ss + oz*c
-                c, ss = vg_cos(cpit), vg_sin(cpit)
-                y1, z2 = oy*c - z1*ss, oy*ss + z1*c
-                c, ss = vg_cos(croll), vg_sin(croll)
-                x2, y2 = x1*c - y1*ss, x1*ss + y1*c
-                f = math.tan(math.radians(_fov) * PHI_INV)
-                if z2 == 0.0:
-                    inv = 1.0
-                else:
-                    inv = 1.0 / z2
-                if f == 0.0:
-                    f_scale = 1.0
-                else:
-                    f_scale = 1.0 / abs(f)
-                x = cx + (x2 * inv * f_scale) * R * (MEUM_NORM + PHI_INV) + float(getattr(g,"camera_pan_x",0.0))*R
-                y = cy - (y2 * inv * f_scale) * R * (MEUM_NORM + PHI_INV) + float(getattr(g,"camera_pan_y",0.0))*R
-                sz = (MEUM + PHI + (MEUM - depth)) * scale * inv
-                if sz < 0.0:
-                    sz = -sz
-                return x, y, sz
-
-            def project_polar(angle, radius, pitch=0.0, depth=1.0):
-                # Convert deterministic polar world content into Cartesian world
-                # coordinates, then subtract the actual player position.
-                return project(float(angle), float(radius), pitch, depth)
-
-            # Depth-sorted layers for proper 2.5D occlusion
-            on_layers = [L for L in g.scene.layers if L.get("on")]
-            on_layers.sort(key=lambda L: -float(L.get("depth", 1.0)))
-            for L in on_layers:
-                shade = float(L.get("shade", 0.7))
-                life = float(L.get("life", 0.7))
-                depth = float(L.get("depth", 1.2))
-                hue = float(L.get("hue", 0.5))
-                # Instrument→asset color bridge when present
+            try:
+                if not p.isActive():
+                    return
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                pal = g.id.get("ui_palette", {})
+                bg = pal.get("bg", "#0b1020")
+                ac = pal.get("accent", "#3fa7ff")
+                dg = pal.get("danger", "#ff5f5f")
+                tx = pal.get("text", "#e8f0ff")
+                w, h = self.width(), self.height()
+                cx, cy = w / 2.0, h / 2.0
+                # Perspective: zoom (W/S) scales the world radius; pitch (mouse aim)
+                # lifts/lowers the view horizon — the fixed movement+aim contract.
+                R = min(w, h) * 0.42 * max(0.35, float(getattr(g, "zoom", 1.0)))
+                cy = cy - float(getattr(g, "pitch", 0.0)) * R * 0.35
+                p.fillRect(self.rect(), QColor(bg))
+                # GAME_BOUND_MEDIA_2026: carrier video is a subdued full-frame
+                # background.  Instrument videos are drawn later as small tiles.
                 try:
-                    _lh, _ls, _lv = g.assets.color_for_layer(hue, shade)
-                    hsv = QColor(ac).toHsv()
-                    # Audio-style finite clamp at the Qt color boundary.
-                    if not math.isfinite(float(_lh)): _lh = 0.0
-                    if not math.isfinite(float(_ls)): _ls = 0.0
-                    if not math.isfinite(float(_lv)): _lv = 0.0
-                    hsv.setHsv(int(round(float(_lh) * 360.0)) % 360,
-                               int(max(0.0, min(1.0, float(_ls))) * 175.0 + 80.0),
-                               int(max(0.0, min(1.0, float(_lv))) * 155.0 + 100.0))
+                    _mr = getattr(g, "bound_media", None)
+                    _ci = getattr(_mr, "carrier_image", None) if _mr is not None else None
+                    if _ci is not None and not _ci.isNull():
+                        self._draw_bound_media_fx(p, _ci, self.rect(), getattr(g, "t", 0.0), name="carrier", carrier=True, opacity=0.42)
+                        p.setOpacity(1.0)
                 except Exception:
-                    hsv = QColor(ac).toHsv()
-                    if not math.isfinite(float(hue)): hue = 0.0
-                    if not math.isfinite(float(shade)): shade = 0.0
-                    shade = max(0.0, min(1.0, float(shade)))
-                    hsv.setHsv(int(round(float(hue) * 360.0)) % 360,
-                               int(90.0 + 165.0 * shade),
-                               int(110.0 + 145.0 * shade))
-                col = hsv
-                # High opacity floor so the scene is always visible
-                col.setAlpha(max(140, min(255, int(110 + 145 * life * shade))))
-                x, y, sz = project(L.get("yaw", 0.0), L.get("dist", 1.0),
-                                   L.get("pitch", 0.0), depth)
-                kind = L.get("kind", "panel")
-                if kind == "filament":
-                    p.setPen(QPen(col, max(1, int(1 + 2.2 * depth))))
-                    p.drawLine(QPointF(cx, cy), QPointF(x, y))
-                elif kind == "polytope":
+                    p.setOpacity(1.0)
+                topo = str(g.id.get("topology") or "open_world")
+
+                try:
+                    _mr = getattr(g, "bound_media", None)
+                    _imgs = list((getattr(_mr, "instrument_images", {}) or {}).items()) if _mr is not None else []
+                    _imgs = _imgs[:4]
+                    if _imgs:
+                        frac = min(0.18, 0.36 / max(2, len(_imgs)))
+                        tw = max(96, int(w * frac)); th = max(54, int(tw * 9 / 16))
+                        gap = 8
+                        for _i, (_nm, _im) in enumerate(_imgs):
+                            if _im is None or _im.isNull(): continue
+                            x = gap if (_i % 2 == 0) else max(gap, w - tw - gap)
+                            y = gap + (_i // 2) * (th + gap)
+                            self._draw_bound_media_fx(
+                                p, _im, QRect(int(x), int(y), int(tw), int(th)),
+                                getattr(g, "t", 0.0), name=_nm, carrier=False, opacity=0.72
+                            )
+                            p.setOpacity(1.0)
+                except Exception:
+                    p.setOpacity(1.0)
+
+                # Planetary 3-D view. The projection basis is rebuilt from gravity
+                # every frame: screen space is tangent to the local gravitational field.
+                def project_planet(v):
+                    try:
+                        right, up, forward = g.planetary.local_frame()
+                        rel = _vsub(v, g.planetary.pos)
+                        x = _vdot(rel, right); y = _vdot(rel, up); z = _vdot(rel, forward)
+                        z += 180.0
+                        f = math.tan(math.radians(float(g.visual_view.get("fov_deg",48.0)))*0.5)
+                        inv = 1.0/max(25.0,z)
+                        return cx + x*inv*R*0.42, cy - y*inv*R*0.42, max(2.0, 900.0*inv)
+                    except Exception:
+                        return cx,cy,3.0
+
+                if hasattr(g, "planetary"):
+                    # Deep-space field is deliberately sparse; complexity comes from
+                    # deterministic body composition, not a giant prebuilt map.
+                    for i, body, bp, bd in g.planetary.bodies_near(g.planetary.pos, 5200.0):
+                        x,y,sz=project_planet(bp)
+                        col=QColor(ac if i==g.planetary.current_planet else tx)
+                        col.setAlpha(230 if bd<2600 else 150)
+                        p.setPen(QPen(col,1)); p.setBrush(col)
+                        rad=max(3.0, min(42.0, body["radius"]*max(0.04,sz/18.0)))
+                        p.drawEllipse(QPointF(x,y),rad,rad)
+                        if i==g.planetary.current_planet:
+                            p.setPen(QPen(QColor(ac),1)); p.setBrush(Qt.BrushStyle.NoBrush)
+                            p.drawEllipse(QPointF(x,y),rad+7,rad+7)
+                        if bd<3200:
+                            p.setPen(QPen(QColor(tx),1)); p.drawText(int(x+rad+4),int(y),body["id"])
+                    # Flight vector / gravity vector. These make orbital intuition
+                    # visible even with helper-sprite-only content.
+                    try:
+                        _,up,forward=g.planetary.local_frame()
+                        gx,gy,_=project_planet(_vadd(g.planetary.pos,_vmul(g.planetary.gravity,900.0)))
+                        vx,vy,_=project_planet(_vadd(g.planetary.pos,_vmul(forward,700.0)))
+                        gp=QColor(dg); gp.setAlpha(170); p.setPen(QPen(gp,2)); p.drawLine(QPointF(cx,cy),QPointF(gx,gy))
+                        vp=QColor(ac); vp.setAlpha(170); p.setPen(QPen(vp,2)); p.drawLine(QPointF(cx,cy),QPointF(vx,vy))
+                    except Exception: pass
+                    # Player craft is always centered; its attitude is defined by the
+                    # gravity-relative frame rather than the old flat-world angle.
+                    cp=QColor(ac); cp.setAlpha(255); p.setPen(QPen(cp,2)); p.setBrush(cp)
+                    p.drawEllipse(QPointF(cx,cy),7,7)
+                    p.drawLine(QPointF(cx-13,cy),QPointF(cx+13,cy))
+
+                _cam_mode = int(getattr(g, "camera_mode", 0) or 0)
+
+                def project(yaw, dist, pitch=0.0, depth=1.0):
+                    # Canonical 3D camera projection. Object count never enters the
+                    # camera transform; only the canonical view state does.
+                    scale = 1.0 / max(0.35, 0.55 + 0.45 * depth)
+                    _fov = float(g.visual_view.get("fov_deg", 48.0))
+                    if _cam_mode == 2:
+                        # 2D top-down orthographic: planar controls transform.
+                        _f2 = math.tan(math.radians(_fov) * 0.5)
+                        _s2 = scale * 0.8 / max(_f2, 0.05)
+                        _x0 = dist * vg_cos(yaw) * _s2 * R * 0.72
+                        _y0 = -dist * vg_sin(yaw) * _s2 * R * 0.72 - pitch * R * 0.35
+                        _sz2 = max(2.0, (6.0 + 10.0 * (1.2 - min(depth, 1.8))) * scale)
+                        return cx + _x0, cy + _y0, _sz2
+                    if _cam_mode == 1:
+                        # First person: pull the eye into the world and widen the lens.
+                        dist = max(0.0, dist - 0.35)
+                        _fov = min(90.0, _fov + 26.0)
+                    ox = dist * vg_cos(yaw) * scale
+                    oy = pitch * scale
+                    oz = dist * vg_sin(yaw) * scale + 1.0
+                    cyaw = math.radians(float(g.visual_view.get("yaw_deg",0.0))) + float(g.aim_in.get("yaw",0.0))
+                    cpit = math.radians(float(g.visual_view.get("pitch_deg",0.0))) + float(g.aim_in.get("pitch",0.0))
+                    croll = math.radians(float(g.visual_view.get("roll_deg",0.0)))
+                    c, ss = vg_cos(cyaw), vg_sin(cyaw)
+                    x1, z1 = ox*c - oz*ss, ox*ss + oz*c
+                    c, ss = vg_cos(cpit), vg_sin(cpit)
+                    y1, z2 = oy*c - z1*ss, oy*ss + z1*c
+                    c, ss = vg_cos(croll), vg_sin(croll)
+                    x2, y2 = x1*c - y1*ss, x1*ss + y1*c
+                    f = math.tan(math.radians(_fov) * 0.5)
+                    inv = 1.0 / max(0.12, z2)
+                    x = cx + (x2 * inv / max(f,0.05)) * R * 0.72
+                    y = cy - (y2 * inv / max(f,0.05)) * R * 0.72
+                    sz = max(2.0, (6.0 + 10.0 * (1.2 - min(depth, 1.8))) * scale * min(1.8, inv))
+                    return x, y, sz
+
+                # Depth-sorted layers for proper 2.5D occlusion
+                on_layers = [L for L in g.scene.layers if L.get("on")]
+                on_layers.sort(key=lambda L: -float(L.get("depth", 1.0)))
+                for L in on_layers:
+                    shade = float(L.get("shade", 0.7))
+                    life = float(L.get("life", 0.7))
+                    depth = float(L.get("depth", 1.2))
+                    hue = float(L.get("hue", 0.5))
+                    # Instrument→asset color bridge when present
+                    try:
+                        _lh, _ls, _lv = g.assets.color_for_layer(hue, shade)
+                        hsv = QColor(ac).toHsv()
+                        # Audio-style finite clamp at the Qt color boundary.
+                        if not math.isfinite(float(_lh)): _lh = 0.0
+                        if not math.isfinite(float(_ls)): _ls = 0.0
+                        if not math.isfinite(float(_lv)): _lv = 0.0
+                        hsv.setHsv(int(round(float(_lh) * 360.0)) % 360,
+                                   int(max(0.0, min(1.0, float(_ls))) * 175.0 + 80.0),
+                                   int(max(0.0, min(1.0, float(_lv))) * 155.0 + 100.0))
+                    except Exception:
+                        hsv = QColor(ac).toHsv()
+                        if not math.isfinite(float(hue)): hue = 0.0
+                        if not math.isfinite(float(shade)): shade = 0.0
+                        shade = max(0.0, min(1.0, float(shade)))
+                        hsv.setHsv(int(round(float(hue) * 360.0)) % 360,
+                                   int(90.0 + 165.0 * shade),
+                                   int(110.0 + 145.0 * shade))
+                    col = hsv
+                    # High opacity floor so the scene is always visible
+                    col.setAlpha(max(140, min(255, int(110 + 145 * life * shade))))
+                    x, y, sz = project(L.get("yaw", 0.0), L.get("dist", 1.0),
+                                       L.get("pitch", 0.0), depth)
+                    kind = L.get("kind", "panel")
+                    if kind == "filament":
+                        p.setPen(QPen(col, max(1, int(1 + 2.2 * depth))))
+                        p.drawLine(QPointF(cx, cy), QPointF(x, y))
+                    elif kind == "polytope":
+                        p.setPen(QPen(col, 2))
+                        p.setBrush(col)
+                        pts = []
+                        for k in range(5):
+                            a = L.get("yaw", 0) + k * math.tau / 5
+                            px = x + sz * 0.7 * vg_cos(a)
+                            py = y + sz * 0.7 * vg_sin(a)
+                            pts.append(QPointF(px, py))
+                        if pts:
+                            p.drawPolygon(*pts) if False else p.drawConvexPolygon(pts)
+                    else:
+                        p.setPen(QPen(col, 1))
+                        p.setBrush(col)
+                        p.drawEllipse(QPointF(x, y), sz, sz * 0.72)
+
+                # Soft world ring (less dominant in open_world)
+                ring_a = 90 if topo in ("open_world", "hub_spoke") else 180
+                ring_col = QColor(tx)
+                ring_col.setAlpha(ring_a)
+                p.setPen(QPen(ring_col, 1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(cx, cy), R, R)
+
+                # Generative level geometry silhouette (seed + level_type)
+                try:
+                    geom = getattr(g, "level_geometry", None) or {}
+                    gpts = geom.get("points") or []
+                    if len(gpts) >= 2:
+                        gcol = QColor(ac)
+                        gcol.setAlpha(110)
+                        p.setPen(QPen(gcol, 2))
+                        prev = None
+                        for gp in gpts:
+                            gx = cx + vg_cos(float(gp["angle"])) * float(gp["radius"]) * R
+                            gy = cy + vg_sin(float(gp["angle"])) * float(gp["radius"]) * R * (0.85 + 0.3 * float(gp.get("height", 0.1)))
+                            if prev is not None:
+                                p.drawLine(QPointF(prev[0], prev[1]), QPointF(gx, gy))
+                            prev = (gx, gy)
+                            p.drawEllipse(QPointF(gx, gy), 3, 3)
+                except Exception:
+                    pass
+
+                # Hazards (danger glows)
+                for a, r, _d in getattr(g, "hazards", HazardRing(0)).pos:
+                    x = cx + vg_cos(a) * r * R
+                    y = cy + vg_sin(a) * r * R
+                    col = QColor(dg)
+                    col.setAlpha(160)
+                    p.setPen(QPen(col, 1))
+                    p.setBrush(col)
+                    p.drawEllipse(QPointF(x, y), 5 + int(r * 10), 5 + int(r * 10))
+
+                # Features — the L-system of L-systems (GROOVEBOX_R23R_FEATURE_LSYSTEMS_20261101)
+                try:
+                    _fg = getattr(g, "features", None)
+                    if _fg is not None:
+                        _near = _fg.nearest(getattr(g, "angle", 0.0))
+                        for _f in _fg.features:
+                            fx = cx + vg_cos(_f["a"]) * _f["r"] * R
+                            fy = cy + vg_sin(_f["a"]) * _f["r"] * R
+                            _hot = _f is _near
+                            col = QColor.fromHsvF(float(_f["hue"]) % 1.0, 0.55, 0.95)
+                            col.setAlpha(240 if _hot else 165)
+                            _segs, _polys = _fg.glyph_lines(_f["string"], 30.0 if _hot else 20.0)
+                            p.setPen(QPen(col, 2 if _hot else 1)); p.setBrush(Qt.BrushStyle.NoBrush)
+                            for x0, y0, x1, y1 in _segs[:160]:
+                                p.drawLine(QPointF(fx + x0, fy + y0), QPointF(fx + x1, fy + y1))
+                            for x0, y0, (_kind, _n), _sz in _polys[:40]:
+                                if _kind == "goava":
+                                    pts = [QPointF(fx + x0 + _sz * math.cos(math.tau * i / _n), fy + y0 + _sz * math.sin(math.tau * i / _n)) for i in range(int(_n))]
+                                    p.drawPolygon(QPolygonF(pts))
+                                else:
+                                    for b in range(int(_n)):
+                                        ang = -math.pi / 2 + (b - (_n - 1) / 2.0) * 0.5
+                                        p.drawLine(QPointF(fx + x0, fy + y0), QPointF(fx + x0 + _sz * math.cos(ang), fy + y0 + _sz * math.sin(ang)))
+                            if _hot:
+                                p.setPen(QPen(QColor(tx), 1)); p.setFont(QFont("Arial", 8))
+                                p.drawText(int(fx + 16), int(fy - 14), f"{_f['sym']}{_f['id']} · E detach · X attach · Z transmute · carrying {len(_fg.held)}")
+                except Exception:
+                    pass
+
+                # Resources
+                for k, (a, r, _v) in enumerate(getattr(g, "resources", ResourceField(0)).pos):
+                    if k in getattr(g.resources, "taken", set()):
+                        continue
+                    col = QColor("#7dff9a")
+                    col.setAlpha(220)
+                    p.setPen(QPen(col, 1))
+                    p.setBrush(col)
+                    x = cx + vg_cos(a) * r * R
+                    y = cy + vg_sin(a) * r * R
+                    p.drawRect(int(x - 4), int(y - 4), 8, 8)
+
+                # Portals
+                for a_in, a_out, r in getattr(g, "portals", PortalGate(0)).gates:
+                    col = QColor("#c77dff")
+                    col.setAlpha(200)
+                    p.setPen(QPen(col, 2))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    x = cx + vg_cos(a_in) * r * R
+                    y = cy + vg_sin(a_in) * r * R
+                    p.drawEllipse(QPointF(x, y), 9, 9)
+                    # faint exit marker
+                    col.setAlpha(90)
+                    p.setPen(QPen(col, 1))
+                    x2 = cx + vg_cos(a_out) * r * R
+                    y2 = cy + vg_sin(a_out) * r * R
+                    p.drawEllipse(QPointF(x2, y2), 5, 5)
+
+                # Waypoints (numbered trail)
+                for k, (a, r) in enumerate(getattr(g, "waypoints", WaypointTrail(0)).pos):
+                    if k in getattr(g.waypoints, "hit", set()):
+                        continue
+                    col = QColor("#ffe066")
+                    col.setAlpha(230 if k == getattr(g.waypoints, "next_idx", 0) else 140)
+                    p.setPen(QPen(col, 2 if k == getattr(g.waypoints, "next_idx", 0) else 1))
+                    p.setBrush(col)
+                    x = cx + vg_cos(a) * r * R
+                    y = cy + vg_sin(a) * r * R
+                    p.drawEllipse(QPointF(x, y), 6, 6)
+                    p.setPen(QPen(QColor(tx), 1))
+                    p.drawText(int(x + 6), int(y - 4), str(k + 1))
+
+                # Sigils — only when this world actually placed them (nexus / sigil hook)
+                if getattr(g.sigils, "count", 0) > 0:
+                    for k, (a, r) in enumerate(g.sigils.pos):
+                        if k in getattr(g.sigils, "collected", set()):
+                            continue
+                        col = QColor(ac)
+                        col.setAlpha(240)
+                        p.setPen(QPen(col, 1))
+                        p.setBrush(col)
+                        x = cx + vg_cos(a) * r * R
+                        y = cy + vg_sin(a) * r * R
+                        p.drawEllipse(QPointF(x, y), 4 + int(r * 8), 4 + int(r * 8))
+
+                # PvE mobs
+                for m in getattr(g, "pve", PveEncounter(0)).mobs:
+                    if not m.get("alive", True):
+                        continue
+                    col = QColor("#ff6b4a")
+                    col.setAlpha(200)
                     p.setPen(QPen(col, 2))
                     p.setBrush(col)
-                    pts = []
-                    for k in range(5):
-                        a = L.get("yaw", 0) + k * math.tau / 5
-                        px = x + sz * 0.7 * vg_cos(a)
-                        py = y + sz * 0.7 * vg_sin(a)
-                        pts.append(QPointF(px, py))
-                    if pts:
-                        p.drawPolygon(*pts) if False else p.drawConvexPolygon(pts)
-                else:
-                    p.setPen(QPen(col, 1))
+                    x = cx + vg_cos(m["angle"]) * m["radius"] * R
+                    y = cy + vg_sin(m["angle"]) * m["radius"] * R
+                    p.drawEllipse(QPointF(x, y), 7, 7)
+
+                # NPCs
+                for n in getattr(g, "npcs", NPCRoster(0)).npcs:
+                    col = QColor("#66d9ef") if not n.get("met") else QColor("#a6e22e")
+                    col.setAlpha(220)
+                    p.setPen(QPen(col, 2))
                     p.setBrush(col)
-                    p.drawEllipse(QPointF(x, y), sz, sz * 0.72)
-
-            # Soft world ring (less dominant in open_world)
-            ring_a = 0 if topo == "open_world" else (90 if topo == "hub_spoke" else 180)
-            ring_col = QColor(tx)
-            ring_col.setAlpha(ring_a)
-            p.setPen(QPen(ring_col, 1))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(cx, cy), R, R)
-
-            # Generative level geometry silhouette (seed + level_type)
-            try:
-                geom = getattr(g, "level_geometry", None) or {}
-                gpts = geom.get("points") or []
-                if len(gpts) >= 2:
-                    gcol = QColor(ac)
-                    gcol.setAlpha(110)
-                    p.setPen(QPen(gcol, 2))
-                    prev = None
-                    for gp in gpts:
-                        gx = cx + vg_cos(float(gp["angle"])) * float(gp["radius"]) * R
-                        gy = cy + vg_sin(float(gp["angle"])) * float(gp["radius"]) * R * (0.85 + 0.3 * float(gp.get("height", 0.1)))
-                        if prev is not None:
-                            p.drawLine(QPointF(prev[0], prev[1]), QPointF(gx, gy))
-                        prev = (gx, gy)
-                        p.drawEllipse(QPointF(gx, gy), 3, 3)
-            except Exception:
-                pass
-
-            # Hazards (danger glows)
-            for a, r, _d in getattr(g, "hazards", HazardRing(0)).pos:
-                x = cx + vg_cos(a) * r * R
-                y = cy + vg_sin(a) * r * R
-                col = QColor(dg)
-                col.setAlpha(160)
-                p.setPen(QPen(col, 1))
-                p.setBrush(col)
-                p.drawEllipse(QPointF(x, y), 5 + int(r * 10), 5 + int(r * 10))
-
-            # Resources
-            for k, (a, r, _v) in enumerate(getattr(g, "resources", ResourceField(0)).pos):
-                if k in getattr(g.resources, "taken", set()):
-                    continue
-                col = QColor("#7dff9a")
-                col.setAlpha(220)
-                p.setPen(QPen(col, 1))
-                p.setBrush(col)
-                x = cx + vg_cos(a) * r * R
-                y = cy + vg_sin(a) * r * R
-                p.drawRect(int(x - 4), int(y - 4), 8, 8)
-
-            # Portals
-            for a_in, a_out, r in getattr(g, "portals", PortalGate(0)).gates:
-                col = QColor("#c77dff")
-                col.setAlpha(200)
-                p.setPen(QPen(col, 2))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                x = cx + vg_cos(a_in) * r * R
-                y = cy + vg_sin(a_in) * r * R
-                p.drawEllipse(QPointF(x, y), 9, 9)
-                # faint exit marker
-                col.setAlpha(90)
-                p.setPen(QPen(col, 1))
-                x2 = cx + vg_cos(a_out) * r * R
-                y2 = cy + vg_sin(a_out) * r * R
-                p.drawEllipse(QPointF(x2, y2), 5, 5)
-
-            # Waypoints (numbered trail)
-            for k, (a, r) in enumerate(getattr(g, "waypoints", WaypointTrail(0)).pos):
-                if k in getattr(g.waypoints, "hit", set()):
-                    continue
-                col = QColor("#ffe066")
-                col.setAlpha(230 if k == getattr(g.waypoints, "next_idx", 0) else 140)
-                p.setPen(QPen(col, 2 if k == getattr(g.waypoints, "next_idx", 0) else 1))
-                p.setBrush(col)
-                x = cx + vg_cos(a) * r * R
-                y = cy + vg_sin(a) * r * R
-                p.drawEllipse(QPointF(x, y), 6, 6)
-                p.setPen(QPen(QColor(tx), 1))
-                p.drawText(int(x + 6), int(y - 4), str(k + 1))
-
-            # Sigils — only when this world actually placed them (nexus / sigil hook)
-            if getattr(g, "primary_focus", "explore") == "sigils" and getattr(g.sigils, "count", 0) > 0:
-                for k, (a, r) in enumerate(g.sigils.pos):
-                    if k in getattr(g.sigils, "collected", set()):
-                        continue
-                    col = QColor(ac)
-                    col.setAlpha(240)
-                    p.setPen(QPen(col, 1))
-                    p.setBrush(col)
-                    x, y, _sz = project(a, r, 0.0, 1.0)
-                    _sr = max(4, int((4 + r * 8) * max(0.7, min(1.5, float(getattr(g, "zoom", 1.0))))))
-                    p.drawEllipse(QPointF(x, y), _sr, _sr)
-
-            # PvE mobs
-            for m in getattr(g, "pve", PveEncounter(0)).mobs:
-                if not m.get("alive", True):
-                    continue
-                col = QColor("#ff6b4a")
-                col.setAlpha(200)
-                p.setPen(QPen(col, 2))
-                p.setBrush(col)
-                x = cx + vg_cos(m["angle"]) * m["radius"] * R
-                y = cy + vg_sin(m["angle"]) * m["radius"] * R
-                p.drawEllipse(QPointF(x, y), 7, 7)
-
-            # NPCs
-            for n in getattr(g, "npcs", NPCRoster(0)).npcs:
-                col = QColor("#66d9ef") if not n.get("met") else QColor("#a6e22e")
-                col.setAlpha(220)
-                p.setPen(QPen(col, 2))
-                p.setBrush(col)
-                x = cx + vg_cos(n["angle"]) * n["radius"] * R
-                y = cy + vg_sin(n["angle"]) * n["radius"] * R
-                p.drawRect(int(x - 5), int(y - 5), 10, 10)
-                p.setPen(QPen(QColor(tx), 1))
-                p.drawText(int(x + 6), int(y - 2), n["name"][:10])
-
-            # Full open-world presentation: procedural 3D-feeling models, sprites,
-            # characters, props and depth, followed by the screen-space overlay.
-            self.world_renderer.draw(p, project, cx, cy, R)
-            self.world_renderer.ambient_audio(0.033)
-            p.setPen(QPen(QColor(tx), 1))
-            p.drawText(int(cx + 12), int(cy - 12), str(g.player_name or "You")[:12])
-
-            # ── Persistent HUD overlay: always know what you're doing ──
-            try:
-                elements = g.active_elements() if hasattr(g, "active_elements") else []
-            except Exception:
-                elements = []
-            pos = {}
-            try:
-                pos = g.position_readout() if hasattr(g, "position_readout") else {}
-            except Exception:
-                pos = {}
-            live = []
-            try:
-                live = sorted(getattr(g, "_live_activities", set()) or [])
-            except Exception:
-                live = []
-
-            # Top bar — controls + position
-            p.setPen(QPen(QColor(tx), 1))
-            p.setFont(QFont("Sans", 9))
-            top1 = (f"WASD move · mouse aim · click activate · ESC menu · F1 help  |  "
-                    f"θ={pos.get('angle_deg', 0)}°  zoom={pos.get('zoom', 1)}  "
-                    f"pitch={pos.get('pitch', 0)}  @ {pos.get('region', '?')}")
-            p.drawText(8, 16, top1[:140])
-            top2 = (f"activities: {', '.join(live) if live else 'none'}  ·  "
-                    f"obj={getattr(g, 'objective', 'survey')}  "
-                    f"free={int(bool(getattr(g, 'free_play', True)))}")
-            p.drawText(8, 32, top2[:140])
-
-            # Bottom bar — vitals + world counts
-            hp = getattr(g, "hp", 100.0)
-            coins = getattr(getattr(g, "purse", None), "coins", 0)
-            pts = getattr(getattr(g, "purse", None), "points", 0)
-            aq = g.quests.active() if getattr(g, "quests", None) else None
-            qtxt = f"{aq['title']} {aq['progress']}/{aq['target']}" if aq else "none"
-            focus = getattr(g, "primary_focus", "explore")
-            world_bits = [f"focus={focus}"]
-            if getattr(g.sigils, "count", 0) > 0:
-                world_bits.append(f"sigils={g.sigils.remaining()}/{g.sigils.count}")
-            world_bits.append(f"res={g.resources.remaining()}")
-            if getattr(g.waypoints, "count", 0) > 0:
-                world_bits.append(f"wp={g.waypoints.remaining()}")
-            world_bits.append(f"pve={g.pve.remaining()}")
-            p.drawText(8, int(h) - 24,
-                       f"{g.id.get('title', '')}  t={g.t:.1f}s  " + "  ".join(world_bits))
-            p.drawText(8, int(h) - 10,
-                       f"HP={hp:.0f}  coins={coins}  pts={pts}  score={getattr(g,'score',0):.1f}  "
-                       f"Lv{getattr(g,'level',1)}  quest={qtxt}  net={g.net.status}")
-
-            # Right-side relevant overlay: only live / non-empty elements
-            relevant = [e for e in elements if e.get("id") in (
-                "activities", "xcorr", "quest", "mini", "chess", "loom", "software"
-            ) or (e.get("id") in ("slots", "snake", "mario", "race", "poker"))]
-            if relevant:
-                p.setFont(QFont("Sans", 8))
-                ry = 48
-                for e in relevant[:10]:
-                    line = f"{e['label']}: {e['value']}"
-                    # semi-transparent strip for readability
-                    bgc = QColor(bg)
-                    bgc.setAlpha(160)
-                    p.fillRect(w - 310, ry - 12, 302, 14, bgc)
+                    x = cx + vg_cos(n["angle"]) * n["radius"] * R
+                    y = cy + vg_sin(n["angle"]) * n["radius"] * R
+                    p.drawRect(int(x - 5), int(y - 5), 10, 10)
                     p.setPen(QPen(QColor(tx), 1))
-                    p.drawText(w - 306, ry, line[:56])
-                    ry += 15
+                    p.drawText(int(x + 6), int(y - 2), n["name"][:10])
 
-            # 2.5D OVERLAY CONTRACT: screen-space UI owns dimensions 1/2 while
-            # the world renderer owns X/Y/Z.  It never changes world coordinates.
-            ov = QColor(ac); ov.setAlpha(90)
-            p.setPen(QPen(ov, 1))
-            p.drawLine(10, 42, min(w-10, 300), 42)
-            p.setPen(QPen(QColor(tx), 1))
-            p.drawText(12, 56, f"3D WORLD · X={getattr(g,'player_x',0.0):+.2f}  Y={getattr(g,'player_y',0.0):+.2f}  Z={getattr(g,'player_z',0.0):+.2f}")
-            p.setFont(QFont("Sans", 9, QFont.Weight.Bold))
-            p.drawText(12, 72, f"AIM · YAW={math.degrees(float(getattr(g,'camera_yaw',0.0)))%360:.1f}°  PITCH={math.degrees(float(getattr(g,'camera_pitch',0.0))):+.1f}°")
-            p.drawText(12, 88, f"TOOL · {str(getattr(g,'selected_tool','pulse')).upper()}   Q/E select · LEFT FIRE/CREATE · RIGHT INTERACT · SPACE FLY · CTRL DOWN")
-            # Interaction grant: a small, persistent affordance makes simple games playable
-            # without requiring the player to discover hidden proximity rules.
-            try:
-                hint = g.interaction_hint()
-                if hint:
-                    p.setFont(QFont("Sans", 11, QFont.Weight.Bold))
+                def draw_face(name, angle, color, size):
+                    x = cx + vg_cos(angle) * R * 0.92
+                    y = cy + vg_sin(angle) * R * 0.92
+                    p.setPen(QPen(color, 2))
+                    p.setBrush(QColor(color))
+                    p.drawEllipse(QPointF(x, y), size, size)
+                    p.drawLine(QPointF(x - size, y + size * 0.6), QPointF(x + size * 0.8, y - size * 0.9))
+                    p.setPen(QPen(QColor(tx), 1))
+                    p.drawText(int(x - size), int(y - size - 4), str(name)[:12])
+                draw_face(g.player_name or "You", g.angle, QColor(ac), 8)
+                for name, rec in sorted((g.remotes or {}).items()):
+                    draw_face(name, float(rec.get("angle", 0.0)), QColor(dg), 6)
+
+                _ay = cx + vg_cos(g.angle) * R * 0.98
+                _ax = cy + vg_sin(g.angle) * R * 0.98
+                _ac = QColor("#ffcc66")
+                _ac.setAlpha(120)
+                p.setPen(QPen(_ac, 1))
+                p.drawLine(QPointF(cx, cy), QPointF(_ay, _ax))
+
+                # ── Persistent HUD overlay: always know what you're doing ──
+                try:
+                    elements = g.active_elements() if hasattr(g, "active_elements") else []
+                except Exception:
+                    elements = []
+                pos = {}
+                try:
+                    pos = g.position_readout() if hasattr(g, "position_readout") else {}
+                except Exception:
+                    pos = {}
+                live = []
+                try:
+                    live = sorted(getattr(g, "_live_activities", set()) or [])
+                except Exception:
+                    live = []
+
+                # Top bar — controls + position
+                p.setPen(QPen(QColor(tx), 1))
+                p.setFont(QFont("Arial", 9))
+                top1 = (f"WASD move · mouse aim · click activate · ESC menu · F1 help  |  "
+                        f"θ={pos.get('angle_deg', 0)}°  zoom={pos.get('zoom', 1)}  "
+                        f"pitch={pos.get('pitch', 0)}  @ {pos.get('region', '?')}")
+                p.drawText(8, 16, top1[:140])
+                top2 = (f"activities: {', '.join(live) if live else 'none'}  ·  "
+                        f"obj={getattr(g, 'objective', 'survey')}  "
+                        f"free={int(bool(getattr(g, 'free_play', True)))}")
+                p.drawText(8, 32, top2[:140])
+
+                # Bottom bar — vitals + world counts
+                hp = getattr(g, "hp", 100.0)
+                coins = getattr(getattr(g, "purse", None), "coins", 0)
+                pts = getattr(getattr(g, "purse", None), "points", 0)
+                aq = g.quests.active() if getattr(g, "quests", None) else None
+                qtxt = f"{aq['title']} {aq['progress']}/{aq['target']}" if aq else "none"
+                focus = getattr(g, "primary_focus", "explore")
+                world_bits = [f"focus={focus}"]
+                if getattr(g.sigils, "count", 0) > 0:
+                    world_bits.append(f"sigils={g.sigils.remaining()}/{g.sigils.count}")
+                world_bits.append(f"res={g.resources.remaining()}")
+                if getattr(g.waypoints, "count", 0) > 0:
+                    world_bits.append(f"wp={g.waypoints.remaining()}")
+                world_bits.append(f"pve={g.pve.remaining()}")
+                try:
+                    pp=g.planetary
+                    p.drawText(8, int(h)-40, f"GRAVITY { _vlen(pp.gravity):.3f}  ALT {(_vlen(_vsub(pp.pos, pp._planet_pos(pp.planets[pp.current_planet],pp.t))) - pp.planets[pp.current_planet]['radius']):.1f}  SECTOR {pp.sector}")
+                except Exception: pass
+                try:
+                    pp=g.planetary
+                    p.drawText(8, int(h)-40, f"GRAVITY { _vlen(pp.gravity):.3f}  ALT {(_vlen(_vsub(pp.pos, pp._planet_pos(pp.planets[pp.current_planet],pp.t))) - pp.planets[pp.current_planet]['radius']):.1f}  SECTOR {pp.sector}")
+                except Exception: pass
+                p.drawText(8, int(h) - 24,
+                           f"{g.id.get('title', '')}  t={g.t:.1f}s  " + "  ".join(world_bits))
+                p.drawText(8, int(h) - 10,
+                           f"HP={hp:.0f}  coins={coins}  pts={pts}  score={getattr(g,'score',0):.1f}  "
+                           f"Lv{getattr(g,'level',1)}  quest={qtxt}  net={g.net.status}")
+
+                # Right-side relevant overlay: only live / non-empty elements
+                relevant = [e for e in elements if e.get("id") in (
+                    "activities", "xcorr", "quest", "mini", "chess", "loom", "software"
+                ) or (e.get("id") in ("slots", "snake", "mario", "race", "poker"))]
+                if relevant:
+                    p.setFont(QFont("Arial", 8))
+                    ry = 48
+                    for e in relevant[:10]:
+                        line = f"{e['label']}: {e['value']}"
+                        # semi-transparent strip for readability
+                        bgc = QColor(bg)
+                        bgc.setAlpha(160)
+                        p.fillRect(w - 310, ry - 12, 302, 14, bgc)
+                        p.setPen(QPen(QColor(tx), 1))
+                        p.drawText(w - 306, ry, line[:56])
+                        ry += 15
+
+                # In-frame chat: recent lines + the compose line (Enter).
+                try:
+                    _recent = list(getattr(g, "chat_log", []) or [])[-5:]
+                    p.setFont(QFont("Arial", 9))
+                    _cy = h - 34 - 16 * len(_recent) - (20 if getattr(g, "chat_compose", None) is not None else 0)
+                    for _ent in _recent:
+                        _c = QColor(tx); _c.setAlpha(190); p.setPen(QPen(_c, 1))
+                        p.drawText(12, int(_cy), f"{_ent.get('sender', '')}: {_ent.get('text', '')}"[:110]); _cy += 16
+                    if getattr(g, "chat_compose", None) is not None:
+                        _bgc = QColor(bg); _bgc.setAlpha(210); p.fillRect(8, int(_cy) - 13, min(w - 16, 720), 19, _bgc)
+                        p.setPen(QPen(QColor(ac), 1)); p.drawText(12, int(_cy), "Say: " + g.chat_compose + "▌   (Enter send · Esc cancel)")
+                except Exception:
+                    pass
+                # In-frame hint (all other UI lives in the F2 main menu).
+                p.setFont(QFont("Arial", 8)); p.setPen(QPen(QColor(tx), 1))
+                p.drawText(10, h - 10, "F2 · Main menu   ·   " + ("Esc / right-click · release mouse" if self._locked else "Click · lock mouse (look)"))
+                # Start questionnaire (in-frame).
+                _q = getattr(g, "questionnaire", None)
+                if _q:
+                    ov = QColor(bg); ov.setAlpha(225); p.fillRect(self.rect(), ov)
+                    _field = _q["fields"][_q["step"]]
+                    p.setPen(QPen(QColor(ac), 2)); p.setFont(QFont("Arial", 15, QFont.Weight.Bold))
+                    p.drawText(QRect(0, int(h * 0.30), w, 30), Qt.AlignmentFlag.AlignCenter, str(g.id.get("title", ""))[:60])
+                    p.setFont(QFont("Arial", 12)); p.setPen(QPen(QColor(tx), 1))
+                    p.drawText(QRect(0, int(h * 0.42), w, 26), Qt.AlignmentFlag.AlignCenter, _field["prompt"])
+                    p.setFont(QFont("Arial", 20, QFont.Weight.Bold)); p.setPen(QPen(QColor(ac), 1))
+                    p.drawText(QRect(0, int(h * 0.50), w, 36), Qt.AlignmentFlag.AlignCenter, (_q["buf"] or _field["default"]) + "▌")
+                    p.setFont(QFont("Arial", 9)); p.setPen(QPen(QColor(tx), 1))
+                    p.drawText(QRect(0, int(h * 0.62), w, 22), Qt.AlignmentFlag.AlignCenter, _field["hint"] + "   ·   Enter = confirm · Esc = use default")
+                    # Open-world controls (live table; remaps show immediately after confirming).
+                    try:
+                        _lines = g.control_lines()
+                        p.setFont(QFont("Consolas", 8)); p.setPen(QPen(QColor(ac), 1))
+                        _x = max(10, w - 300); _y = 24
+                        p.drawText(_x, _y, "CONTROLS"); _y += 14
+                        p.setPen(QPen(QColor(tx), 1))
+                        for _ln in _lines[: max(4, (h - 40) // 13)]:
+                            p.drawText(_x, _y, _ln[:44]); _y += 13
+                    except Exception:
+                        pass
+                    return
+
+                # ── ESC menu: full active-element readout ──
+                if getattr(g, "menu_open", False):
+                    overlay = QColor(bg)
+                    overlay.setAlpha(210)
+                    p.fillRect(self.rect(), overlay)
                     p.setPen(QPen(QColor(ac), 2))
-                    p.drawText(int(cx-170), int(h-52), hint)
-            except Exception:
-                pass
-
-            # LIVE PHYSICS PLOT: compact plot-providing telemetry, not merely
-            # a decorative graph. It exposes recent speed and sequence motion
-            # so the player can see exactly how inputs become movement.
-            hist = list(getattr(g, "physics_history", []) or [])[-90:]
-            if len(hist) >= 2 and w > 520 and h > 300:
-                px0, py0, pw, ph = 12, h - 108, 250, 68
-                bgp = QColor(bg); bgp.setAlpha(185); p.fillRect(px0, py0, pw, ph, bgp)
-                p.setPen(QPen(QColor(ac), 1)); p.drawRect(px0, py0, pw, ph)
-                p.setFont(QFont("Sans", 7)); p.drawText(px0 + 5, py0 + 10, "PHYSICS TRACE · speed / sequence motion")
-                vals = [max(0.0, min(1.0, float(r.get("speed", 0.0)) / max(0.001, float(getattr(g, "physics_max_speed", 7.5))))) for r in hist]
-                pts = []
-                for i, v in enumerate(vals):
-                    xx = px0 + 5 + (pw - 10) * i / max(1, len(vals)-1)
-                    yy = py0 + ph - 7 - (ph - 20) * v
-                    pts.append(QPointF(xx, yy))
-                for a,b in zip(pts, pts[1:]):
-                    p.drawLine(a, b)
-                cur = hist[-1]
-                p.setPen(QPen(QColor(tx), 1))
-                p.drawText(px0 + 5, py0 + ph - 7,
-                           f"v={float(cur.get('speed',0)):.2f}  a=({float(cur.get('ax',0)):+.2f},{float(cur.get('az',0)):+.2f})  step={int(cur.get('step',0))}")
-
-            # World annotation near the player: explicit cause/effect labels.
-            p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
-            p.setPen(QPen(QColor(tx), 1))
-            p.drawText(12, h - 118,
-                       f"PLAYER PHYSICS: velocity=({float(getattr(g,'velocity_x',0)):+.2f}, {float(getattr(g,'velocity_z',0)):+.2f})  "
-                       f"sequence step={int(getattr(g,'sequence_step',0))}  movement×{float(getattr(g,'sequence_motion_factor',1.0)):.2f}")
-
-            # ── ESC menu: full active-element readout ──
-            if getattr(g, "menu_open", False):
-                overlay = QColor(bg)
-                overlay.setAlpha(210)
-                p.fillRect(self.rect(), overlay)
-                p.setPen(QPen(QColor(ac), 2))
-                p.setFont(QFont("Sans", 12, QFont.Weight.Bold))
-                p.drawText(24, 36, "STATUS MENU  (ESC to close)")
-                p.setFont(QFont("Sans", 9))
-                p.setPen(QPen(QColor(tx), 1))
-                y = 58
-                for e in elements:
-                    line = f"{e['label']}:  {e['value']}"
-                    p.drawText(28, y, line[:90])
-                    y += 16
-                    if y > h - 30:
-                        p.drawText(28, y, "…")
-                        break
-                p.setPen(QPen(QColor(ac), 1))
-                p.drawText(24, min(h - 12, y + 12),
-                           "All features list a readout above · /status reprints in chat")
+                    p.setFont(QFont("Arial", 12, QFont.Weight.Bold))
+                    p.drawText(24, 36, "STATUS MENU  (ESC to close)")
+                    p.setFont(QFont("Arial", 9))
+                    p.setPen(QPen(QColor(tx), 1))
+                    p.drawText(28, 54, self.fps_text())     # GAME_FPS_MENU_20261102: shown only here
+                    y = 74
+                    for e in elements:
+                        line = f"{e['label']}:  {e['value']}"
+                        p.drawText(28, y, line[:90])
+                        y += 16
+                        if y > h - 30:
+                            p.drawText(28, y, "…")
+                            break
+                    p.setPen(QPen(QColor(ac), 1))
+                    p.drawText(24, min(h - 12, y + 12),
+                               "All features list a readout above · /status reprints in chat")
+            finally:
+                if p.isActive():
+                    p.end()
 
     class ControlPanel(QWidget):
         def __init__(self, game, window, parent=None):
             super().__init__(parent)
             self.game = game
             self.window = window
-            self.setFixedWidth(360)
+            self.setFixedWidth(400)
             pal = game.id.get("ui_palette", {})
             self._bg = pal.get("bg", "")
             self._build()
+            self._tabify()
+
+        # ---- GROOVEBOX_R23R_GAME_MENU_TABS_20261101: F2 main menu with side tabs ----
+        def _tabify(self):
+            from PyQt6.QtWidgets import QTabWidget, QListWidget, QGroupBox as _QGB
+            old = self.layout()
+            items = []
+            while old.count():
+                items.append(old.takeAt(0))
+            pages = {}
+            tabs = QTabWidget(); tabs.setTabPosition(QTabWidget.TabPosition.West)
+            self._menu_pages = {}
+            def page(name):
+                if name not in pages:
+                    w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(6, 6, 6, 6); pages[name] = v
+                    self._menu_pages[name] = w        # keep the page alive until it is in the tab widget
+                return pages[name]
+            # Inventory (default) and Character are new; existing groups keep their widgets.
+            inv = page("Inventory")
+            inv.addWidget(QLabel("<b>Carried feature parts</b> (E detach · X attach)"))
+            self.inv_parts = QListWidget(); inv.addWidget(self.inv_parts, 1)
+            row = QHBoxLayout()
+            b_att = QPushButton("Attach to nearest"); b_att.clicked.connect(self._inv_attach)
+            b_drop = QPushButton("Drop"); b_drop.clicked.connect(self._inv_drop)
+            b_tr = QPushButton("Transmute nearest"); b_tr.clicked.connect(lambda: (self.game.feature_action("transmute"), self.refresh()))
+            row.addWidget(b_att); row.addWidget(b_drop); row.addWidget(b_tr); inv.addLayout(row)
+            inv.addWidget(QLabel("<b>Items</b> (double-click to equip)"))
+            self.inv_items = QListWidget(); self.inv_items.itemDoubleClicked.connect(self._inv_equip); inv.addWidget(self.inv_items, 1)
+            self.inv_purse = QLabel(""); inv.addWidget(self.inv_purse)
+            ch = page("Character")
+            self.char_lbl = QLabel(""); self.char_lbl.setWordWrap(True); ch.addWidget(self.char_lbl)
+            ch.addWidget(QLabel("<b>Controls</b>"))
+            self.ctrl_view = QPlainTextEdit(); self.ctrl_view.setReadOnly(True); ch.addWidget(self.ctrl_view, 1)
+            rr = QHBoxLayout(); self.ctrl_edit = QLineEdit(); self.ctrl_edit.setPlaceholderText("action=KEY, action=KEY")
+            b_map = QPushButton("Apply"); b_map.clicked.connect(self._remap)
+            rr.addWidget(self.ctrl_edit, 1); rr.addWidget(b_map); ch.addLayout(rr)
+            route = {"World": "World", "Network": "Social", "Chat": "Social", "How to Play (F1)": "Game"}
+            for it in items:
+                wdg = it.widget(); lay = it.layout()
+                if wdg is not None and isinstance(wdg, _QGB) and wdg.title() in route:
+                    page(route[wdg.title()]).addWidget(wdg)
+                elif wdg is not None and wdg in (getattr(self, "title_lbl", None), getattr(self, "ident_lbl", None)):
+                    page("World").insertWidget(0, wdg) if wdg is self.title_lbl else page("World").insertWidget(1, wdg)
+                elif wdg is not None:
+                    page("Game").addWidget(wdg)
+                elif lay is not None:
+                    page("Game").addLayout(lay)
+            for name in ("Inventory", "Character", "World", "Social", "Game"):
+                v = page(name); v.addStretch(1)
+                tabs.addTab(self._menu_pages[name], name)
+            tabs.setCurrentIndex(0)                 # Inventory is the default tab
+            QWidget().setLayout(old)                # discard the old (now empty) layout
+            nl = QVBoxLayout(self); nl.setContentsMargins(0, 0, 0, 0)
+            nl.addWidget(QLabel("<b>MAIN MENU</b> · F2 to return to the world")); nl.addWidget(tabs, 1)
+            self.tabs = tabs
+
+        def _inv_attach(self):
+            g = self.game
+            row = self.inv_parts.currentRow()
+            if 0 <= row < len(g.features.held):
+                g.features.held.append(g.features.held.pop(row))     # attach the selected part
+            g.feature_action("attach"); self.refresh()
+
+        def _inv_drop(self):
+            g = self.game
+            row = self.inv_parts.currentRow()
+            if 0 <= row < len(g.features.held):
+                part = g.features.held.pop(row); g.push_status(f"[FEATURE] dropped {part[:24]}")
+            self.refresh()
+
+        def _inv_equip(self, item):
+            iid = item.data(Qt.ItemDataRole.UserRole)
+            if iid and self.game.items.equip(iid):
+                self.game.push_status(f"[ITEM] equipped {item.text()}")
+            self.refresh()
+
+        def _remap(self):
+            self.game.remap_controls(self.ctrl_edit.text()); self.ctrl_edit.clear(); self.refresh()
+
+        def _refresh_tabs(self):
+            from PyQt6.QtWidgets import QListWidgetItem
+            g = self.game
+            if not hasattr(self, "inv_parts"):
+                return
+            held = list(getattr(g.features, "held", []) or [])
+            if [self.inv_parts.item(i).text() for i in range(self.inv_parts.count())] != [h[:60] for h in held]:
+                cur = self.inv_parts.currentRow(); self.inv_parts.clear()
+                for h in held:
+                    self.inv_parts.addItem(h[:60])
+                self.inv_parts.setCurrentRow(min(cur, self.inv_parts.count() - 1))
+            items = getattr(g, "items", None)
+            if items is not None:
+                rows = [(d["id"], f"{'★ ' if items.equipped == d['id'] else ''}{d['name']} ×{items.inventory.get(d['id'], 0)} · {d['tag']} · power {d['power']:.2f}")
+                        for d in items.defs if items.inventory.get(d["id"], 0) > 0]
+                if [self.inv_items.item(i).text() for i in range(self.inv_items.count())] != [r[1] for r in rows]:
+                    self.inv_items.clear()
+                    for iid, txt in rows:
+                        it = QListWidgetItem(txt); it.setData(Qt.ItemDataRole.UserRole, iid); self.inv_items.addItem(it)
+            purse = getattr(g, "purse", None)
+            if purse is not None:
+                self.inv_purse.setText(f"Coins {purse.coins} · Points {purse.points} · Score {g.score:.2f}")
+            av = getattr(g, "avatar", None)
+            if av:
+                self.char_lbl.setText(
+                    f"Character #{av['number']:g} · glyph {av['symbol']}<br>"
+                    f"thrust {av['thrust_gain']:.2f} · gravity ×{av['gravity_scale']:.2f} · drag {av['drag']:.2f}<br>"
+                    f"reach {av['reach']:.2f} · speed {av['speed']:.2f} · start #{av['position_number']:g}")
+            else:
+                self.char_lbl.setText("Character not chosen yet (start questionnaire).")
+            lines = "\n".join(g.control_lines())
+            if self.ctrl_view.toPlainText() != lines:
+                self.ctrl_view.setPlainText(lines)
 
         def _build(self):
             lay = QVBoxLayout(self)
@@ -8993,22 +8483,6 @@ if HAS_UI:
             )
             self.ident_lbl.setWordWrap(True)
             lay.addWidget(self.ident_lbl)
-            # MAIN-COMMAND-TREE_2026: the side rail is a game chat console with
-            # explicit command categories, while detailed telemetry lives in
-            # the same transcript rather than a forest of permanent panels.
-            cmdbox = QGroupBox("In-Game Command Tree")
-            cmdlay = QHBoxLayout(cmdbox)
-            self.command_tree = QComboBox()
-            self.command_tree.addItems(["CHAT", "WORLD", "PLAYER", "TOOLS", "NETWORK", "CAMERA", "PHYSICS", "HELP"])
-            self.command_tree.currentTextChanged.connect(self._command_category_changed)
-            self.command_btn = QPushButton("Run")
-            self.command_btn.clicked.connect(self._run_tree_command)
-            cmdlay.addWidget(self.command_tree)
-            cmdlay.addWidget(self.command_btn)
-            lay.addWidget(cmdbox)
-            self.tabs=QTabWidget(); lay.addWidget(self.tabs,1)
-            self.tabs.tabBar().setVisible(False)
-            self.tabs.setDocumentMode(True)
             box = QGroupBox("World")
             vb = QVBoxLayout(box)
             self.pos_lbl = QLabel("Pos θ=0°  @ open field")
@@ -9023,19 +8497,16 @@ if HAS_UI:
             self.tags_lbl = QLabel("Tags: starter")
             self.kind_lbl = QLabel(f"Kind: {g.software_kind}  (always sound+visual+UI)")
             self.fn_lbl = QLabel("Fn: —")
-            self.controls_lbl = QLabel("Controls: WASD move · mouse look · RMB interact · LMB create/fire · 1-9 equip · 0 select · Space fly · wheel zoom")
-            self.controls_lbl.setWordWrap(True)
-            self.audio_lbl = QLabel("Audio: initializing…")
             self.fn_lbl.setWordWrap(True)
             self.djbar = QProgressBar()
             self.djbar.setRange(0, 1000)
             self.djbar.setValue(0)
             self.djbar.setTextVisible(False)
             for lbl in (self.pos_lbl, self.act_lbl, self.score_lbl, self.level_lbl, self.sigil_lbl, self.eco_lbl,
-                        self.quest_lbl, self.tags_lbl, self.kind_lbl, self.fn_lbl, self.controls_lbl, self.audio_lbl):
+                        self.quest_lbl, self.tags_lbl, self.kind_lbl, self.fn_lbl):
                 vb.addWidget(lbl)
             vb.addWidget(self.djbar)
-            worldtab=QWidget(); wl=QVBoxLayout(worldtab); wl.addWidget(box); self.tabs.addTab(worldtab,"WORLD")
+            lay.addWidget(box)
             nbox = QGroupBox("Network")
             nb = QVBoxLayout(nbox)
             self.role_lbl = QLabel(f"Role: {self._role_text()}")
@@ -9068,14 +8539,14 @@ if HAS_UI:
             nb.addWidget(self.connect_edit)
             nb.addLayout(hr)
             nb.addWidget(btn_switch)
-            nett=QWidget(); nl=QVBoxLayout(nett); nl.addWidget(nbox); self.tabs.addTab(nett,"SERVER")
+            lay.addWidget(nbox)
             chatbox = QGroupBox("Chat")
             cb = QVBoxLayout(chatbox)
             self.chat_view = QPlainTextEdit()
             self.chat_view.setReadOnly(True)
             self.chat_view.setMaximumBlockCount(500)
             self.chat_edit = QLineEdit()
-            self.chat_edit.setPlaceholderText("CHAT or /command · /help shows command tree · ESC menu")
+            self.chat_edit.setPlaceholderText("/status  /menu  /report  or chat · ESC opens readout")
             self.chat_edit.returnPressed.connect(self._send_chat)
             btn_send = QPushButton("Send")
             btn_send.clicked.connect(self._send_chat)
@@ -9084,85 +8555,7 @@ if HAS_UI:
             cr.addWidget(btn_send)
             cb.addWidget(self.chat_view)
             cb.addLayout(cr)
-            chatt=QWidget(); cl=QVBoxLayout(chatt); cl.addWidget(chatbox); self.tabs.addTab(chatt,"CHAT")
-            # ── MODERN CONTROL STRIP (2026) ──────────────────────────────
-            # Compact, always-visible game-feel controls: camera, sensitivity,
-            # reticle, minimap, FOV readout.  Pure UI — does not alter the
-            # free modulator / scenograph math.
-            ctrl_box = QGroupBox("Modern Controls")
-            ctrl_lay = QVBoxLayout(ctrl_box)
-            # Row 1: camera mode + cycle
-            cam_row = QHBoxLayout()
-            self.cam_mode_lbl = QLabel("Camera: 2.5D")
-            btn_cam = QPushButton("Cycle Cam")
-            btn_cam.setToolTip("Cycle camera modes (Shift+wheel also works)")
-            btn_cam.clicked.connect(lambda: (g.cycle_camera(1), self.refresh()))
-            cam_row.addWidget(self.cam_mode_lbl, 1)
-            cam_row.addWidget(btn_cam)
-            ctrl_lay.addLayout(cam_row)
-            # Row 2: look sensitivity
-            sens_row = QHBoxLayout()
-            sens_row.addWidget(QLabel("Look sens"))
-            self.sens_spin = QSpinBox()
-            self.sens_spin.setRange(1, 100)
-            self.sens_spin.setValue(int(float(getattr(g, "look_sensitivity", 0.35)) * 100) if hasattr(g, "look_sensitivity") else 35)
-            self.sens_spin.setSuffix("%")
-            self.sens_spin.setToolTip("Mouse-look sensitivity (1–100%)")
-            def _set_sens(v):
-                try:
-                    g.look_sensitivity = max(0.01, float(v) / 100.0)
-                except Exception:
-                    pass
-            self.sens_spin.valueChanged.connect(_set_sens)
-            if not hasattr(g, "look_sensitivity"):
-                g.look_sensitivity = 0.35
-            sens_row.addWidget(self.sens_spin)
-            ctrl_lay.addLayout(sens_row)
-            # Row 3: toggles (reticle / minimap / vignette / hold-to-sprint)
-            tog_row = QHBoxLayout()
-            self.chk_reticle = QCheckBox("Reticle")
-            self.chk_reticle.setChecked(bool(getattr(g, "show_reticle", True)))
-            self.chk_reticle.toggled.connect(lambda on: setattr(g, "show_reticle", bool(on)))
-            self.chk_minimap = QCheckBox("Minimap")
-            self.chk_minimap.setChecked(bool(getattr(g, "show_minimap", True)))
-            self.chk_minimap.toggled.connect(lambda on: setattr(g, "show_minimap", bool(on)))
-            self.chk_vignette = QCheckBox("Vignette")
-            self.chk_vignette.setChecked(bool(getattr(g, "show_vignette", False)))
-            self.chk_vignette.toggled.connect(lambda on: setattr(g, "show_vignette", bool(on)))
-            for w in (self.chk_reticle, self.chk_minimap, self.chk_vignette):
-                tog_row.addWidget(w)
-            ctrl_lay.addLayout(tog_row)
-            # Row 4: FOV / zoom readout + reset view
-            fov_row = QHBoxLayout()
-            self.fov_lbl = QLabel("FOV —  Zoom —")
-            btn_reset_view = QPushButton("Reset View")
-            btn_reset_view.setToolTip("Reset yaw/pitch/zoom to identity")
-            def _reset_view():
-                try:
-                    g.camera_yaw_target = 0.0
-                    g.camera_pitch_target = 0.0
-                    g.camera_yaw = 0.0
-                    g.camera_pitch = 0.0
-                    g.zoom = 1.0
-                    g.push_status("VIEW reset")
-                    self.refresh()
-                except Exception:
-                    pass
-            btn_reset_view.clicked.connect(_reset_view)
-            fov_row.addWidget(self.fov_lbl, 1)
-            fov_row.addWidget(btn_reset_view)
-            ctrl_lay.addLayout(fov_row)
-            # Row 5: quick actions
-            qa_row = QHBoxLayout()
-            for label, cmd in (("Interact", "activate"), ("Inventory", "inventory"),
-                               ("Map", "map"), ("Photo", "photo")):
-                b = QPushButton(label)
-                b.setToolTip(f"/{cmd}")
-                b.clicked.connect(lambda _=False, c=cmd: (g.push_status(f"/{c}"), getattr(g, c, lambda: None)() if callable(getattr(g, c, None)) else None, self.refresh()))
-                qa_row.addWidget(b)
-            ctrl_lay.addLayout(qa_row)
-            lay.addWidget(ctrl_box)
-
+            lay.addWidget(chatbox)
             actions = QHBoxLayout()
             btn_reset = QPushButton("Reset World")
             btn_report = QPushButton("/report")
@@ -9173,7 +8566,7 @@ if HAS_UI:
             actions.addWidget(btn_reset)
             actions.addWidget(btn_report)
             actions.addWidget(btn_quit)
-            help_tab=QWidget(); hl=QVBoxLayout(help_tab); hl.addLayout(actions)
+            lay.addLayout(actions)
             seats = QHBoxLayout()
             btn_invite = QPushButton("Invite Friend")
             btn_how = QPushButton("How to Play")
@@ -9183,17 +8576,14 @@ if HAS_UI:
             # No permanent minigame buttons.  Activities surface only when the
             # protected gate opens (area + player state + music).  Use /chess,
             # /activity, or the live status label — never a hardcoded always-on control.
-            hl.addLayout(seats)
-            hl.addWidget(btn_how)
-            controls_lbl = QLabel("CONTROLS: W/A/S/D = move · mouse = look/aim · wheel = zoom · Shift+wheel = camera · click = activate · ESC = menu · F1 = help")
-            controls_lbl.setWordWrap(True)
-            hl.addWidget(controls_lbl)
+            lay.addLayout(seats)
+            lay.addWidget(btn_how)
             self.chess_lbl = QLabel(
                 "Activities: none live — enter a region, hold an allowing state, "
                 "and let the music numbers open a scoring/arcade/social class."
             )
             self.chess_lbl.setWordWrap(True)
-            hl.addWidget(self.chess_lbl)
+            lay.addWidget(self.chess_lbl)
             howbox = QGroupBox("How to Play (F1)")
             hb = QVBoxLayout(howbox)
             self.how_view = QPlainTextEdit()
@@ -9205,141 +8595,8 @@ if HAS_UI:
             except Exception:
                 pass
             hb.addWidget(self.how_view)
-            hl.addWidget(howbox); hl.addStretch(1); self.tabs.addTab(help_tab,"HELP")
-            pt=QWidget(); pl=QVBoxLayout(pt); self.character_lbl=QLabel(); self.character_lbl.setWordWrap(True); self.quick_lbl=QLabel(); self.quick_lbl.setWordWrap(True); pl.addWidget(QLabel("CHARACTER DECORATION")); pl.addWidget(self.character_lbl); pl.addWidget(QLabel("1-9 equip · 0 select interaction/tool/event")); pl.addWidget(self.quick_lbl); self.tabs.insertTab(0,pt,"PLAYER")
-            it=QWidget(); il=QVBoxLayout(it); self.inventory_view=QPlainTextEdit(); self.inventory_view.setReadOnly(True); il.addWidget(self.inventory_view); self.tabs.insertTab(1,it,"INVENTORY")
-            qt=QWidget(); ql=QVBoxLayout(qt); self.quest_view=QPlainTextEdit(); self.quest_view.setReadOnly(True); ql.addWidget(self.quest_view); self.tabs.insertTab(2,qt,"QUESTS")
-            st=QWidget(); sl=QVBoxLayout(st); self.spell_view=QPlainTextEdit(); self.spell_view.setReadOnly(True); sl.addWidget(self.spell_view); self.tabs.insertTab(3,st,"SPELLS / EVENTS")
-            nt=QWidget(); nl=QVBoxLayout(nt); self.npc_view=QPlainTextEdit(); self.npc_view.setReadOnly(True); nl.addWidget(self.npc_view); self.tabs.addTab(nt,"NPC LIFE")
-            ht=QWidget(); hl=QVBoxLayout(ht); self.closet_view=QPlainTextEdit(); self.closet_view.setReadOnly(True); hl.addWidget(self.closet_view); self.tabs.addTab(ht,"CLOSET")
-            jt=QWidget(); jl=QVBoxLayout(jt); self.journal_view=QPlainTextEdit(); self.journal_view.setReadOnly(True); jl.addWidget(self.journal_view); self.tabs.addTab(jt,"JOURNAL")
-            kt=QWidget(); kl=QVBoxLayout(kt); self.skills_view=QPlainTextEdit(); self.skills_view.setReadOnly(True); kl.addWidget(self.skills_view); self.tabs.addTab(kt,"SKILLS")
-            ct=QWidget(); cfl=QVBoxLayout(ct); self.craft_view=QPlainTextEdit(); self.craft_view.setReadOnly(True); cfl.addWidget(self.craft_view); self.refine_button=QPushButton("REFINE STARTER SUPPLIES → 1 HIGHER-LEVEL ITEM"); self.refine_button.clicked.connect(lambda: (self.append_status(self.game.refine_starter_supplies()), self.refresh())); cfl.addWidget(self.refine_button); self.tabs.addTab(ct,"CRAFTING")
-            gt=QWidget(); gl=QVBoxLayout(gt); self.gameplay_view=QPlainTextEdit(); self.gameplay_view.setReadOnly(True); gl.addWidget(self.gameplay_view); gt_note=QLabel("Q Quests · J Journal · I Inventory · K Skills · L Server · B Crafting · G Gameplay · 1-9 Equip · 0 Select"); gt_note.setWordWrap(True); gl.addWidget(gt_note); self.tabs.addTab(gt,"GAMEPLAY")
-            # ENGINE tab: playlist → engine-mask attenuation graph
-            et = QWidget(); el = QVBoxLayout(et)
-            el.addWidget(QLabel("Playlist → Engine attenuation (canonical goals)"))
-            el.addWidget(QLabel("RND scatter · PL phase grid · GOAVA pure lattice · EUC rhythm · SEED variation"))
-            self._eng_sliders = {}
-            self._eng_mask_checks = {}
-            for eng, goal in (
-                ("randomizer", "spectral scatter / density"),
-                ("phase_lock", "phase congruence / grid"),
-                ("goava", "pure-tone / lattice identity"),
-                ("euclidean", "rhythmic structure"),
-                ("seeded", "seed-authored variation"),
-            ):
-                row = QHBoxLayout()
-                chk = QCheckBox(eng)
-                chk.setChecked(bool((getattr(g, "engine_mask", {}) or {}).get(eng, False)))
-                def _tog(on, name=eng):
-                    try:
-                        g.engine_mask[name] = bool(on)
-                        g._apply_engine_attenuation()
-                    except Exception:
-                        pass
-                chk.toggled.connect(_tog)
-                self._eng_mask_checks[eng] = chk
-                row.addWidget(chk)
-                row.addWidget(QLabel(goal), 1)
-                sp = QSpinBox()
-                sp.setRange(0, 200)
-                sp.setValue(int(float((getattr(g, "engine_attenuation", {}) or {}).get(eng, 1.0)) * 100))
-                sp.setSuffix("%")
-                def _att(v, name=eng):
-                    try:
-                        g.set_engine_attenuation(name, float(v) / 100.0)
-                        g._apply_engine_attenuation()
-                    except Exception:
-                        pass
-                sp.valueChanged.connect(_att)
-                self._eng_sliders[eng] = sp
-                row.addWidget(sp)
-                el.addLayout(row)
-            self.engine_graph_lbl = QLabel("live: —")
-            self.engine_graph_lbl.setWordWrap(True)
-            el.addWidget(self.engine_graph_lbl)
-            self.chunk_lbl = QLabel("chunks: —")
-            el.addWidget(self.chunk_lbl)
-            el.addStretch(1)
-            self.tabs.addTab(et, "ENGINE")
-
-        def show_tab(self, name):
-            wanted = str(name).strip().upper()
-            aliases = {"SERVER": "SERVER", "NETWORK": "SERVER", "GAMEPLAY": "GAMEPLAY"}
-            wanted = aliases.get(wanted, wanted)
-            for i in range(self.tabs.count()):
-                if self.tabs.tabText(i).strip().upper() == wanted:
-                    self.tabs.setCurrentIndex(i)
-                    return True
-            return False
-
-        def _populate_gameplay_panes(self):
-            g = self.game
-            try:
-                if hasattr(self, "inventory_view"):
-                    lines = []
-                    for i in range(10):
-                        if i == 0:
-                            eq = "NOTHING EQUIPPED" if not getattr(g.items, "equipped", None) else "reserved inventory slot"
-                            lines.append(f"0 · {eq}")
-                        else:
-                            iid = g.quick_slots[i-1]
-                            d = next((x for x in g.items.defs if x["id"] == iid), None) if iid else None
-                            lines.append(f"{i} · {d['name'] if d else '—'}")
-                    lines.append("")
-                    lines.extend(f"{g.items.describe(d['id'])} × {g.items.inventory.get(d['id'],0)}" for d in g.items.defs if g.items.inventory.get(d['id'],0))
-                    self.inventory_view.setPlainText("\n".join(lines))
-                if hasattr(self, "quest_view"):
-                    self.quest_view.setPlainText("\n".join(f"{'✓' if q.get('done') else '·'} {q['title']} {q['progress']}/{q['target']}" for q in g.quests.quests))
-                if hasattr(self, "npc_view"):
-                    lines=["NPC LIFE · LIVING WORLD ROUTINES"]
-                    for n in getattr(getattr(g,"npcs",None),"npcs",[])[:12]:
-                        lines.append(f"{n.get('name','NPC')} · {n.get('role','citizen')} · {n.get('activity_label','REST')} → {n.get('activity_target','home')}")
-                    lines.append("\nNPC activity can feed quests, trade, crafting, training, patrols, companions and social encounters.")
-                    self.npc_view.setPlainText("\n".join(lines))
-                if hasattr(self, "spell_view"):
-                    self.spell_view.setPlainText(g.zero_menu_text() + "\n\nEvery listed item/action/event has a deterministic numeric sound signature; values are audibly mapped without sample files.")
-                if hasattr(self, "skills_view"):
-                    self.skills_view.setPlainText(
-                        f"LEVEL {g.level}\n\n"
-                        f"Score: {g.score:.2f}\n"
-                        f"Difficulty: {g.difficulty_mult:.2f}×\n"
-                        f"Sequence motion: {getattr(g,'sequence_motion_factor',1.0):.2f}×\n"
-                        f"Flight profile: {getattr(g,'flight_profile','—')}"
-                    )
-                if hasattr(self, "craft_view"):
-                    self.craft_view.setPlainText("CRAFTING\n\nSpawn kit: every seed-defined low-level/natural supply is present at the beginning.\n\nREFINE: consume 3–4 low-level supplies → usually 1 higher-level item.\nB opens this pane; refinement is deliberately lossy so high-level items remain valuable.")
-                if hasattr(self, "gameplay_view"):
-                    self.gameplay_view.setPlainText(HOW_TO_PLAY or "")
-                if hasattr(self,"closet_view"):
-                    cv=g.character.snapshot(); self.closet_view.setPlainText("CLOSET\n\n"+f"Experience: {cv.get('experience',0):.2f}\nDesign freedom: {cv.get('freedom',1):.2f}\nDecoration: {cv.get('decoration_level',0):.2f}\nPopulation average: {cv.get('population_average',.5):.2f}\n\nExperience and population style gently influence expression; your design remains editable.\nH = open closet.")
-                if hasattr(self, "journal_view"):
-                    hist = getattr(g, "physics_history", [])[-18:]
-                    home_line=""
-                    if getattr(g,"home",None) is not None:
-                        hd=g.home.distance(g); hs="OWNED · LEISURE" if g.home.owned else "AVAILABLE TO OWN"
-                        home_line=f"★ HOME · {hs} · {hd:.1f}m · leisure priority {g.home.journal_priority(g):.2f}\n"
-                    self.journal_view.setPlainText(home_line + ("\n".join(
-                        f"t={row.get('t',0):.1f}  pos=({row.get('x',0):.2f},{row.get('z',0):.2f})  speed={row.get('speed',0):.2f}  step={row.get('step',0)}"
-                        for row in hist
-                    ) or "Journal is waiting for gameplay history…"))
-            except Exception:
-                pass
-
-        def open_zero_menu(self):
-            g=self.game; items=g.interaction_items(); dlg=QDialog(self); dlg.setWindowTitle("0 · Select Interaction / Tool / Event"); dl=QVBoxLayout(dlg); lst=QListWidget()
-            for item in items: lst.addItem(QListWidgetItem(item["label"]))
-            if items: lst.setCurrentRow(int(getattr(g,"selection_index",0))%len(items))
-            dl.addWidget(lst); bb=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel); dl.addWidget(bb); bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
-            if dlg.exec():
-                item=g.select_zero_item(lst.currentRow()); self.append_status(f"0 MENU → {item['label'] if item else 'none'}"); self.refresh()
-
-        def _edit_character(self):
-            axis=self.character_axis.currentText() if hasattr(self,"character_axis") else "crest"
-            value=self.game.character.cycle_design(axis, .12)
-            self.append_status(f"CHARACTER DESIGN · {axis}={value:.2f} · freedom remains {self.game.character.freedom:.2f}")
-            self.refresh()
+            lay.addWidget(howbox)
+            lay.addStretch(1)
 
         def _invite(self):
             g = self.game
@@ -9381,18 +8638,6 @@ if HAS_UI:
                     f"live={', '.join(live) or 'none'} | reg={reg_s} | topo={topo} hue={hue_s} | "
                     f"frame={fid or '—'} — area+state+music open activities; audio judges the same field."
                 )
-
-        def _command_category_changed(self, category):
-            choices = {
-                "CHAT": "/status", "WORLD": "/world", "PLAYER": "/report",
-                "TOOLS": "/help", "NETWORK": "/status", "CAMERA": "/controls", "PHYSICS": "/status", "HELP": "/help"
-            }
-            self.command_btn.setText(choices.get(str(category), "/status"))
-
-        def _run_tree_command(self):
-            cmd = self.command_btn.text().strip()
-            self.chat_edit.setText(cmd)
-            self._send_chat()
 
         def _role_text(self):
             g = self.game
@@ -9444,12 +8689,8 @@ if HAS_UI:
                     for line in str(out).splitlines():
                         self.append_status(line)
                     self.window.view.update()
-                elif text == "/host":
-                    self.game.dispatch_control("host_mode", panel=self)
-                    self._sync_chat_from_game()
-                elif text == "/client":
-                    self.game.dispatch_control("client_mode", panel=self)
-                    self._sync_chat_from_game()
+                elif text in ("/host", "/client"):
+                    self._switch_role()
                 else:
                     # The chat box is also the in-game console. Route every
                     # slash command to the same command parser as CLI so the
@@ -9477,19 +8718,6 @@ if HAS_UI:
                 g.push_status("world is host-authoritative; switch to host to reset.")
                 return
             g.reset_world()
-            try:
-                cs=g.character.snapshot(); self.character_lbl.setText(f"experience {cs['experience']:.2f} · design freedom {cs['freedom']:.2f} · decoration {cs['decoration_level']:.2f} · population average {cs['population_average']:.2f}")
-                inv=[]
-                for i in range(1,10):
-                    iid=g.quick_slots[i-1]
-                    if iid is None:
-                        ids=[k for k,v in g.items.inventory.items() if int(v)>0]; iid=ids[i-1] if i-1<len(ids) else None
-                    d=next((x for x in g.items.defs if x['id']==iid),None) if iid else None; inv.append(f"{i}:{d['name'] if d else '—'}")
-                self.quick_lbl.setText("  ".join(inv)+f"\nEquipped: {g.items.equipped or '—'}")
-                self.inventory_view.setPlainText("\n".join(f"{d['name']} × {g.items.inventory.get(d['id'],0)}" for d in g.items.defs if g.items.inventory.get(d['id'],0)))
-                self.quest_view.setPlainText("\n".join(f"{'✓' if q.get('done') else '·'} {q['title']} {q['progress']}/{q['target']}" for q in g.quests.quests))
-                self.spell_view.setPlainText(g.zero_menu_text())
-            except Exception: pass
             self.score_lbl.setText(f"Score {g.score:.2f}")
             self.level_lbl.setText(f"Level {g.level}  (x{g.difficulty_mult:.2f})")
             focus = getattr(g, "primary_focus", "explore")
@@ -9503,8 +8731,14 @@ if HAS_UI:
             self.chat_view.appendPlainText(json.dumps(snap, indent=2, sort_keys=True))
 
         def refresh(self):
+            try:
+                self._refresh_tabs()
+            except Exception as _tab_exc:
+                print(f"[menu] {_tab_exc}")
+            self._refresh_rest()
+
+        def _refresh_rest(self):
             g = self.game
-            self._populate_gameplay_panes()
             try:
                 pos = g.position_readout()
                 self.pos_lbl.setText(
@@ -9547,34 +8781,7 @@ if HAS_UI:
                 pass
             self.djbar.setValue(max(0, min(1000, int(g.music.dj * 1000))))
             self.net_lbl.setText(g.net.status)
-            self.role_lbl.setText(f"Role: {self._role_text()} · H=Host · Server tab=connections")
-            # Modern control strip readouts
-            try:
-                if hasattr(self, "cam_mode_lbl"):
-                    self.cam_mode_lbl.setText(f"Camera: {g.camera_mode_name()}")
-                if hasattr(self, "fov_lbl"):
-                    vv = getattr(g, "visual_view", {}) or {}
-                    fov = float(vv.get("fov_deg", 48.0) or 48.0)
-                    z = float(getattr(g, "zoom", 1.0) or 1.0)
-                    self.fov_lbl.setText(f"FOV {fov:.0f}°  Zoom {z:.2f}x")
-            except Exception:
-                pass
-            # Engine attenuation graph + chunk streamer status
-            try:
-                if hasattr(self, "engine_graph_lbl"):
-                    live = getattr(g, "_engine_attenuation_live", {}) or {}
-                    parts = [f"{k}={float(v):.2f}" for k, v in live.items()]
-                    self.engine_graph_lbl.setText("live: " + (", ".join(parts) if parts else "—"))
-                if hasattr(self, "chunk_lbl"):
-                    n = len(getattr(g, "_visible_chunks", []) or [])
-                    cache = 0
-                    try:
-                        cache = len(getattr(g.chunks, "_cache", {}) or {})
-                    except Exception:
-                        pass
-                    self.chunk_lbl.setText(f"chunks visible={n}  cache={cache}")
-            except Exception:
-                pass
+            self.role_lbl.setText(f"Role: {self._role_text()}")
             try:
                 self._refresh_chess_lbl()
             except Exception:
@@ -9637,30 +8844,32 @@ if HAS_UI:
             QApplication.processEvents()
 
 
+    def _groovebox_ptt(on):
+        """Ask the local Groovebox (Nearby service) to start/stop push-to-talk."""
+        import threading as _th, urllib.request as _ur
+        def _go():
+            for port in ([int(os.environ["GROOVEBOX_NEARBY_PORT"])] if os.environ.get("GROOVEBOX_NEARBY_PORT", "").isdigit() else []) + list(range(8784, 8797)):
+                try:
+                    req = _ur.Request(f"http://127.0.0.1:{port}/api/v1/ptt?on={1 if on else 0}", data=b"", method="POST")
+                    with _ur.urlopen(req, timeout=1.5) as r:
+                        if r.status == 200:
+                            return
+                except Exception:
+                    continue
+        _th.Thread(target=_go, daemon=True).start()
+
+
     class GameWindow(QMainWindow):
         def __init__(self, game):
             super().__init__()
             self.game = game
-            self.setWindowTitle(f"{game.id['title']}")
-            # Match the main Groovebox's screen-aware footprint rather than
-            # opening a tiny secondary universe.  Still freely resizable.
             try:
-                screen = self.screen() or QApplication.primaryScreen()
-                avail = screen.availableGeometry() if screen else None
-            except Exception:
-                avail = None
-            if avail is not None and avail.width() > 0 and avail.height() > 0:
-                self.resize(min(1600, int(avail.width()*0.92)), min(1100, int(avail.height()*0.92)))
-                self.move(avail.center().x()-self.width()//2, avail.center().y()-self.height()//2)
-            else:
-                self.resize(1300, 950)
-            pal = game.id.get("ui_palette", {})
-            self.setStyleSheet(f"""
-                QMainWindow, QWidget {{ background: {pal.get('bg','#0b1020')}; color: {pal.get('text','#e8f0ff')}; }}
-                QGroupBox {{ border: 1px solid {pal.get('accent','#3fa7ff')}; border-radius: 6px; margin-top: 8px; padding-top: 6px; }}
-                QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; color: {pal.get('accent','#3fa7ff')}; }}
-                QPushButton, QComboBox, QLineEdit {{ background: {pal.get('bg','#0b1020')}; color: {pal.get('text','#e8f0ff')}; border: 1px solid {pal.get('accent','#3fa7ff')}; padding: 4px; }}
-            """)
+                game.bound_media = BoundMediaRuntime(game, self)
+            except Exception as _media_err:
+                game.bound_media = None
+                print(f"[game media] {_media_err}")
+            self.setWindowTitle(f"{game.id['title']}")
+            self.resize(1040, 620)
             central = QWidget()
             self.setCentralWidget(central)
             split = QSplitter(Qt.Orientation.Horizontal, central)
@@ -9670,33 +8879,63 @@ if HAS_UI:
             split.addWidget(self.panel)
             split.setStretchFactor(0, 3)
             split.setStretchFactor(1, 0)
-            self.panel.setVisible(False)
             hv = QVBoxLayout(central)
+            hv.setContentsMargins(0, 0, 0, 0)
             hv.addWidget(split)
+            # GROOVEBOX_R23R_INFRAME_UI_20261101: the scene owns the window; the old
+            # side panel is the F2 main menu.
+            self.panel.setVisible(False)
             self.timer = QTimer(self)
             self.timer.setInterval(33)
             self.timer.timeout.connect(self._tick)
             self.timer.start()
             self._last = time.monotonic()
-            audio_ok = bool(getattr(game, "start_audio", lambda: False)())
-            try: self.panel.audio_lbl.setText("Audio: LIVE" if audio_ok else "Audio: unavailable (install sounddevice/PortAudio)")
-            except Exception: pass
+            # World/viewport remains ~30 FPS, but text/status widgets are control
+            # rate only.  Rewriting dozens of QLabel values every frame causes
+            # needless layout/paint traffic on integrated GPUs and tablets.
+            self._panel_interval = 0.10
+            self._next_panel_refresh = self._last
+            self._net_per_frame = 64
+            # In-frame start questionnaire (character number -> look + physics,
+            # position number -> smart start, player name when online).
+            _default_char = str(int(_safe_int_seed(game.id["seed"]) % 1000))
+            _fields = [
+                {"key": "character", "prompt": "Character number — any number shapes your look and physics",
+                 "default": _default_char, "hint": "digits, decimal point, minus", "numeric": True},
+                {"key": "position", "prompt": "Position number — chooses where you start (smartly)",
+                 "default": _default_char, "hint": "same number = start near your character's home", "numeric": True},
+            ]
             if game.online:
-                name, ok = QInputDialog.getText(self, "Player name", "Name on the orbit:", text="Player")
-                if ok and name.strip():
-                    game.player_name = name.strip()[:24]
+                _fields.append({"key": "name", "prompt": "Player name on the orbit", "default": "Player",
+                                "hint": "letters and digits", "numeric": False})
+                _fields.append({"key": "world", "prompt": "World mode with other players: my / their / blend, or a ratio 0–1 (your share)",
+                                "default": "blend", "hint": "both 'my' = separate worlds · both 'blend' = full merge · otherwise averaged",
+                                "numeric": False, "free": True})
+            _fields.append({"key": "controls", "prompt": "Edit controls (optional) — type action=KEY, action=KEY",
+                            "default": "", "hint": "e.g. jump=J, fire=K · keys listed on the right", "numeric": False,
+                            "free": True})
+            self._r32_q_fields = _fields
+            # GROOVEBOX_R32_PLAY_NOW_20261110: the character / position seed questions are asked as an
+            # overlay while the game already runs — WASD / arrows move during the numeric questions
+            # (they never typed into a numeric field). F1 re-opens them; GROOVEBOX_GAME_START_QUESTIONS=0
+            # skips them (defaults applied).
+            if os.environ.get("GROOVEBOX_GAME_START_QUESTIONS", "1") != "0" or game.online:
+                game.questionnaire = {"step": 0, "buf": "", "fields": _fields, "answers": {}}
+            else:
+                game.questionnaire = None
+                try:
+                    game.set_character(_default_char, _default_char)
+                except Exception:
+                    pass
+                try:
+                    self.panel.append_status("WASD to move · mouse to look · F1 = character / position / controls")
+                except Exception:
+                    pass
             # seed the panel with existing chat/status
             for entry in game.chat_log:
                 self.panel.append_status(f"[{entry['t']:.1f}] {entry['sender']}: {entry['text']}")
             self._splash_active = False
             self._splash_until = 0.0
-
-        def closeEvent(self, event):
-            try: self.timer.stop()
-            except Exception: pass
-            try: self.game.stop_audio()
-            except Exception: pass
-            super().closeEvent(event)
 
         def run_splash(self):
             """Visible splash: composition bed plays while a title overlay is shown."""
@@ -9720,68 +8959,215 @@ if HAS_UI:
             self.panel.append_status("--- PLAY ---")
 
         def _tick(self):
+            # Hidden/minimized windows should consume effectively no game render
+            # budget.  show/change events restart timing without a giant dt jump.
+            if not self.isVisible() or self.isMinimized():
+                return
             g = self.game
             now = time.monotonic()
             dt = max(1/120, min(1/20, now - self._last))
             self._last = now
             if self.timer.isActive() and g.running:
-                g.tick(dt)
-            while True:
+                # GROOVEBOX_R32_PLAYABILITY_20261109: player speed / slow-mo / pause and physics feel.
+                try:
+                    import game_playability as _gpl
+                    if getattr(self, "_r32_paused", False):
+                        dt = 0.0
+                    else:
+                        dt = _gpl.dt_scaled(dt)
+                    for _wobj in (getattr(g, "planetary", None), getattr(g, "world", None), getattr(g, "ball", None)):
+                        _gpl.apply_to_world(_wobj)
+                    if not hasattr(g, "_r32_lives"):
+                        g._r32_lives = int(_gpl.SETTINGS.get("lives", 3))
+                except Exception:
+                    pass
+                if dt > 0.0:
+                    g.tick(dt)
+            # Bound queue work per frame.  Bursts are preserved in the queue and
+            # drained over subsequent frames instead of monopolising the GUI loop.
+            for _ in range(self._net_per_frame):
                 try:
                     obj = g.net.in_queue.get_nowait()
                 except queue.Empty:
                     break
                 if obj.get("type") in ("chat", "sys"):
                     self.panel.append_status(f"[{g.t:.1f}] {obj.get('sender', 'sys')}: {obj.get('text', '')}")
-            self.panel.refresh()
+            if now >= self._next_panel_refresh:
+                self._next_panel_refresh = now + self._panel_interval
+                self.panel.refresh()
             self.view.update()
 
-        def show_game_tab(self, name):
-            """Keyboard-connected panes: every gameplay system remains one tab graph."""
-            if hasattr(self, "panel") and self.panel is not None:
-                if self.panel.show_tab(name):
-                    if not bool(getattr(self.game,"menu_open",False)):
-                        self.game.toggle_menu()
-                    self.panel.setVisible(True)
-                    self.panel.refresh()
-                    self.panel.append_status(f"MENU → {str(name).upper()}")
-                    self.view.setFocus(Qt.FocusReason.OtherFocusReason)
-                    return True
-            return False
+        def _set_runtime_active(self, active):
+            media = getattr(self.game, "bound_media", None)
+            if media is not None:
+                try:
+                    media.set_active(bool(active))
+                except Exception:
+                    pass
+            self._last = time.monotonic()
+            self._next_panel_refresh = self._last
+
+        def showEvent(self, e):
+            super().showEvent(e)
+            self._set_runtime_active(True)
+            if not self.timer.isActive():
+                self.timer.start()
+
+        def hideEvent(self, e):
+            self.timer.stop()
+            self._set_runtime_active(False)
+            super().hideEvent(e)
+
+        def changeEvent(self, e):
+            super().changeEvent(e)
+            if e.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+                try: self.view.unlock_mouse()
+                except Exception: pass
+            if e.type() == QEvent.Type.WindowStateChange:
+                minimized = self.isMinimized()
+                self._set_runtime_active(not minimized)
+                if minimized:
+                    self.timer.stop()
+                elif self.isVisible() and not self.timer.isActive():
+                    self.timer.start()
+
+        def _answer_questionnaire(self, e):
+            g = self.game; q = g.questionnaire; k = e.key()
+            field = q["fields"][q["step"]]
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+                val = q["buf"].strip() if k != Qt.Key.Key_Escape else ""
+                q["answers"][field["key"]] = val or field["default"]
+                q["buf"] = ""; q["step"] += 1
+                if q["step"] >= len(q["fields"]):
+                    a = q["answers"]
+                    if a.get("name"):
+                        g.player_name = str(a["name"])[:24]
+                    if a.get("controls"):
+                        g.remap_controls(a["controls"])
+                    if a.get("world"):
+                        g.set_world_pref(g.parse_world_pref(a["world"]))
+                    g.questionnaire = None
+                    g.set_character(a.get("character"), a.get("position"))
+                self.view.update(); return
+            if k == Qt.Key.Key_Backspace:
+                q["buf"] = q["buf"][:-1]
+            else:
+                ch = e.text()
+                if ch and (ch.isdigit() or (field["numeric"] and ch in ".-") or (not field["numeric"] and (ch.isalnum() or ch in " _-"))
+                           or (field.get("free") and ch in "=,.")):
+                    q["buf"] = (q["buf"] + ch)[:96 if field.get("free") else 32]
+            self.view.update()
+
+        def _r32_key_name(self, e):
+            try:
+                from PyQt6.QtGui import QKeySequence
+                return QKeySequence(e.key()).toString() or e.text()
+            except Exception:
+                return e.text()
+
+        def keyReleaseEvent(self, e):
+            if e.key() == Qt.Key.Key_F8 and not e.isAutoRepeat():
+                _groovebox_ptt(False)
+                return
+            try:
+                import game_playability as _gpl
+                if not e.isAutoRepeat() and self._r32_key_name(e).lower() == str(_gpl.SETTINGS.get("slowmo_key", "Shift")).lower():
+                    _gpl.set_slowmo(False)
+            except Exception:
+                pass
+            try:
+                super().keyReleaseEvent(e)
+            except Exception:
+                pass
+
+        _R32_MOVE_KEYS = None
 
         def keyPressEvent(self, e):
             g = self.game
             k = e.key()
+            q = getattr(g, "questionnaire", None)
+            if q:
+                try:
+                    field = q["fields"][q["step"]]
+                    if field.get("numeric") and k in (Qt.Key.Key_W, Qt.Key.Key_A, Qt.Key.Key_S, Qt.Key.Key_D,
+                                                      Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Right,
+                                                      Qt.Key.Key_Space, Qt.Key.Key_Q, Qt.Key.Key_E):
+                        act = g.resolve_key(int(k.value) if hasattr(k, "value") else int(k)) if hasattr(g, "resolve_key") else None
+                        if act is None:
+                            act = {Qt.Key.Key_W: "move_forward", Qt.Key.Key_Up: "move_forward", Qt.Key.Key_S: "move_back",
+                                   Qt.Key.Key_Down: "move_back", Qt.Key.Key_A: "move_left", Qt.Key.Key_Left: "move_left",
+                                   Qt.Key.Key_D: "move_right", Qt.Key.Key_Right: "move_right"}.get(k)
+                        if act:
+                            g.dispatch_control(act, self.panel)
+                            self.view.update(); return
+                except Exception:
+                    pass
+            if k == Qt.Key.Key_F1 and not getattr(g, "questionnaire", None) and getattr(self, "_r32_q_fields", None):
+                g.questionnaire = {"step": 0, "buf": "", "fields": self._r32_q_fields, "answers": {}}
+                self.view.update(); return
+            # GROOVEBOX_R32_PLAYABILITY_20261109: slow-mo (hold) and pause (toggle) keys.
+            try:
+                import game_playability as _gpl
+                if not e.isAutoRepeat() and getattr(g, "chat_compose", None) is None:
+                    _kn = self._r32_key_name(e).lower()
+                    if _kn == str(_gpl.SETTINGS.get("slowmo_key", "Shift")).lower():
+                        _gpl.set_slowmo(True)
+                    elif _kn == str(_gpl.SETTINGS.get("pause_key", "P")).lower() and not getattr(g, "questionnaire", None):
+                        self._r32_paused = not getattr(self, "_r32_paused", False)
+                        try:
+                            self.panel.append_status("--- PAUSED ---" if self._r32_paused else "--- PLAY ---")
+                        except Exception:
+                            pass
+                        return
+            except Exception:
+                pass
+            if getattr(g, "questionnaire", None):
+                self._answer_questionnaire(e); return
+            # GROOVEBOX_R23R_INFRAME_CHAT_20261101: Enter always opens the local chat
+            # line in the frame; Enter sends (chat or /commands), Esc cancels.
+            if getattr(g, "chat_compose", None) is not None:
+                if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    text = g.chat_compose.strip(); g.chat_compose = None
+                    if text:
+                        try:
+                            self.panel.chat_edit.setText(text); self.panel._send_chat()
+                        except Exception as _chat_exc:
+                            print(f"[chat] {_chat_exc}")
+                elif k == Qt.Key.Key_Escape:
+                    g.chat_compose = None
+                elif k == Qt.Key.Key_Backspace:
+                    g.chat_compose = g.chat_compose[:-1]
+                elif e.text() and e.text().isprintable():
+                    g.chat_compose = (g.chat_compose + e.text())[:160]
+                self.view.update(); return
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not self.panel.isVisible():
+                self.view.unlock_mouse(); g.chat_compose = ""; self.view.update(); return
+            # GROOVEBOX_R23R_JAM_PTT_SHARE_20261101: hold F8 = push-to-talk through
+            # the local Groovebox (mic-only live stream heard by nearby players).
+            if k == Qt.Key.Key_F8:
+                if not e.isAutoRepeat():
+                    _groovebox_ptt(True)
+                return
+            # F2 = main menu (the former side panel); releases the mouse.
+            if k == Qt.Key.Key_F2:
+                self.view.unlock_mouse()
+                self.panel.setVisible(not self.panel.isVisible())
+                self.view.update(); return
+            if k == Qt.Key.Key_Escape and getattr(self.view, "_locked", False):
+                self.view.unlock_mouse(); self.view.update(); return
+            if k in (Qt.Key.Key_E, Qt.Key.Key_X, Qt.Key.Key_Z) and hasattr(g, "features"):
+                g.feature_action({Qt.Key.Key_E: "detach", Qt.Key.Key_X: "attach", Qt.Key.Key_Z: "transmute"}[k])
+                self.view.update(); return
             # ESC always opens/closes the status menu (active-element readout).
             if k == Qt.Key.Key_Escape:
-                # ESC is an unconditional mouse/input escape hatch.  Release
-                # cursor capture BEFORE toggling the menu so the pointer is
-                # visibly free even if menu/status rendering raises.
-                try:
-                    self.view._release_mouse_and_input()
-                except Exception:
-                    pass
-                try:
-                    self.view.setFocus(Qt.FocusReason.OtherFocusReason)
-                except Exception:
-                    pass
                 try:
                     out = g.toggle_menu()
                     if hasattr(self, "panel") and self.panel is not None:
-                        self.panel.setVisible(bool(getattr(g,"menu_open",False)))
-                        if getattr(g,"menu_open",False): self.panel.refresh()
                         for line in str(out).splitlines():
                             self.panel.append_status(line)
                 except Exception as err:
                     print(f"[menu] {err}")
                 self.view.update()
-                return
-            # QUICK-SLOTS_2026: 1-9 equip; 0 opens selectable interaction/tool/event list.
-            if Qt.Key.Key_1 <= k <= Qt.Key.Key_9:
-                g.equip_quick_slot(int(k-Qt.Key.Key_0)); self.panel.refresh(); return
-            if k == Qt.Key.Key_0:
-                try: self.panel.open_zero_menu()
-                except Exception: self.panel.append_status(g.zero_menu_text())
                 return
             # AUTO_CONTROLS_2026: resolve via the complexity-derived scheme first.
             try:
@@ -9801,32 +9187,16 @@ if HAS_UI:
             if k == Qt.Key.Key_F1:
                 self.panel._how()
                 return
-            if k == Qt.Key.Key_H:
-                self.show_game_tab("CLOSET"); return
-            if k == Qt.Key.Key_J:
-                self.show_game_tab("JOURNAL"); return
             super().keyPressEvent(e)
-
-        def keyReleaseEvent(self, e):
-            g = self.game
-            k = e.key()
-            # Release the movement impulse so one key press never becomes a
-            # sticky orbit/spin state. Look controls remain momentary too.
-            try:
-                action = g.resolve_key(k, int(e.modifiers().value) if hasattr(e.modifiers(), "value") else 0)
-            except Exception:
-                action = None
-            release = {"move_forward": {"dz": -0.6}, "move_back": {"dz": 0.6},
-                       "move_left": {"dx": 0.6}, "move_right": {"dx": -0.6}}
-            if action in release:
-                vals = release[action]
-                g.perspective_move(**vals)
-                self.view.update()
-                return
-            super().keyReleaseEvent(e)
 
         def closeEvent(self, e):
             self.timer.stop()
+            media = getattr(self.game, "bound_media", None)
+            if media is not None:
+                try:
+                    media.shutdown()
+                except Exception:
+                    pass
             if getattr(self.game, "record_path", None):
                 try:
                     path = self.game.save_recording(
@@ -9879,15 +9249,31 @@ def parse_args(argv):
 def _write_wav_mono(path, samples, sr=22050):
     """Write a mono float list as 16-bit PCM WAV (stdlib only)."""
     n = len(samples) or 1
-    with wave.open(path, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        frames = bytearray()
-        for s in samples:
-            v = int(max(-1.0, min(1.0, float(s))) * 32767)
-            frames += struct.pack("<h", v)
-        w.writeframes(bytes(frames))
+    # Never leave a zero-byte/half-written WAV that a later launch mistakes for
+    # a completed asset. Write beside the destination, then atomically publish.
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".wav-install-", suffix=".tmp", dir=parent)
+    os.close(fd)
+    try:
+        with wave.open(tmp, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            frames = bytearray()
+            for s in samples:
+                v = int(max(-1.0, min(1.0, float(s))) * 32767)
+                frames += struct.pack("<h", v)
+            w.writeframes(bytes(frames))
+        with wave.open(tmp, "rb") as check:
+            if check.getnframes() < 1 or check.getframerate() != sr:
+                raise wave.Error("generated WAV failed validation")
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp): os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _render_music_mono(seed, seconds=12.0, sr=22050):
@@ -9957,16 +9343,24 @@ def install_game(identity, root_dir=None, progress=None):
             elif kind == "sfx":
                 _write_wav_mono(path, _render_sfx_mono(seeds, os.path.basename(path)[:-4]))
             elif kind == "models":
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump({
-                        "name": os.path.basename(path)[:-5],
-                        "primitive": prim[i % len(prim)],
-                        "from_seed": True,
-                        "seed": seed_val,
-                    }, f, indent=2)
-            ensured += 1
-        except Exception:
-            pass
+                model_tmp = path + ".tmp"
+                try:
+                    with open(model_tmp, "w", encoding="utf-8") as f:
+                        json.dump({
+                            "name": os.path.basename(path)[:-5],
+                            "primitive": prim[i % len(prim)],
+                            "from_seed": True,
+                            "seed": seed_val,
+                        }, f, indent=2)
+                    os.replace(model_tmp, path)
+                finally:
+                    try:
+                        if os.path.exists(model_tmp): os.remove(model_tmp)
+                    except OSError: pass
+            if os.path.isfile(path) and os.path.getsize(path) > 44:
+                ensured += 1
+        except Exception as err:
+            print(f"[SIM] asset install failed for {os.path.basename(path)}: {err}")
     mpath = os.path.join(dirs["assets"], f"assets_{fp}.json")
     try:
         with open(mpath, "w", encoding="utf-8") as f:
@@ -9988,6 +9382,36 @@ def install_game(identity, root_dir=None, progress=None):
     if progress is not None:
         progress(total, total, f"assets ready ({ensured}/{total} ensured)…")
     return ensured
+
+
+def _r32_savestate(game):
+    """R32.9: one savestate per game per Groovebox — load now, save at exit (both the CLI and the windowed path)."""
+    _sp = os.environ.get("GROOVEBOX_GAME_SAVESTATE", "")
+    if not _sp:
+        return None
+    try:
+        with open(_sp, "r", encoding="utf-8") as _f:
+            _st = json.load(_f)
+        game.load_economy(_st.get("economy") or {})
+        game.angle = float(_st.get("angle", game.angle))
+        game._own_progress = True                       # recorded locally: it wins in shared worlds
+        if isinstance(_st.get("remotes"), dict):
+            game._remote_saves = dict(_st["remotes"])  # as host: the progress of everyone who played here
+    except Exception:
+        pass
+
+    def _save_state(_g=game, _p=_sp):
+        try:
+            os.makedirs(os.path.dirname(_p), exist_ok=True)
+            with open(_p + ".tmp", "w", encoding="utf-8") as _f:
+                json.dump({"economy": _g.economy_snapshot(), "angle": float(getattr(_g, "angle", 0.0)),
+                           "remotes": dict(getattr(_g, "_remote_saves", {}) or {})}, _f)
+            os.replace(_p + ".tmp", _p)
+        except Exception:
+            pass
+    import atexit as _ax
+    _ax.register(_save_state)
+    return _save_state
 
 
 def main(argv=None):
@@ -10036,7 +9460,10 @@ def main(argv=None):
         if not HAS_UI and not A["cli"]:
             print("[UI] PyQt6 not found — CLI fallback. Install PyQt6 for the panel.")
         # CLI path: splash() is inside Game.run()
+        _save = _r32_savestate(g)
         g.run(seconds=A["seconds"])
+        if _save:
+            _save()
         if g.record_path:
             path = g.save_recording(g.record_path,
                                     make_wav=resolve_codec(g.record_path)[0] in ("wav",))
@@ -10053,9 +9480,18 @@ def main(argv=None):
     QApplication.processEvents()
     loading.set_status("Preparing /tmp kit…")
 
+    # Installation is CPU-heavy (WAV synthesis can generate hundreds of thousands
+    # of samples). Run it independently and marshal progress back to the GUI thread;
+    # QApplication.processEvents alone cannot keep up when one WAV takes seconds.
+    _install_events = queue.Queue(maxsize=64)
     def _install_progress(done, total, text):
-        loading.set_status(text)
-        loading.set_progress(done, total)
+        try:
+            _install_events.put_nowait((int(done), int(total), str(text)))
+        except queue.Full:
+            try: _install_events.get_nowait()
+            except queue.Empty: pass
+            try: _install_events.put_nowait((int(done), int(total), str(text)))
+            except queue.Full: pass
 
     # Explicit kit root under /tmp so in-app launches are inspectable:
     #   /tmp/groovebox_games/<fingerprint>/assets/{sfx,media,models}
@@ -10072,17 +9508,48 @@ def main(argv=None):
         _sim_dir = tempfile.mkdtemp(prefix="vg_sim_", dir="/tmp")
 
     loading.set_status(f"Installing assets → {_sim_dir}")
-    _n_assets = 0
+    _install_result = {"assets": 0, "error": None, "done": False}
+    def _install_worker():
+        try:
+            _install_result["assets"] = install_game(IDENTITY, root_dir=_sim_dir, progress=_install_progress)
+        except Exception as err:
+            _install_result["error"] = str(err)
+        finally:
+            _install_result["done"] = True
+    _install_thread = threading.Thread(target=_install_worker, name="GrooveboxGameAssetInstall", daemon=True)
+    _install_thread.start()
+    while _install_thread.is_alive():
+        try:
+            while True:
+                done, total, message = _install_events.get_nowait()
+                loading.set_status(message); loading.set_progress(done, total)
+        except queue.Empty:
+            pass
+        QApplication.processEvents()
+        time.sleep(0.015)
+    _install_thread.join(timeout=0.2)
     try:
-        _n_assets = install_game(IDENTITY, root_dir=_sim_dir, progress=_install_progress)
+        while True:
+            done, total, message = _install_events.get_nowait()
+            loading.set_status(message); loading.set_progress(done, total)
+    except queue.Empty:
+        pass
+    if _install_result["error"]:
+        print(f"[SIM] asset install: {_install_result['error']}")
+        loading.set_status(f"Asset step partially skipped: {_install_result['error']}")
+    else:
+        _n_assets = int(_install_result["assets"] or 0)
         loading.set_status(f"Kit ready ({_n_assets} assets) in {_sim_dir}")
-    except Exception as err:
-        print(f"[SIM] asset install: {err}")
-        loading.set_status(f"Asset step skipped: {err}")
 
     loading.set_status("Building world + network…")
     QApplication.processEvents()
     game = Game(host_mode=A["host"], port=A["port"], connect=A["connect"])
+    _save_state = _r32_savestate(game)          # R32.9: same helper as the CLI path
+    if _save_state:
+        try:
+            app.aboutToQuit.connect(_save_state)
+        except Exception:
+            pass
     if A["record_format"] and not A["record"]:
         A["record"] = "gameplay." + (A["record_format"] or "gz")
     game.record_path = A["record"]
@@ -10105,7 +9572,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()'''
+    main()
+'''
 
 # =============================================================================
 # THREE-PATHWAY CONTRACT_2026 — audio / visual / game are each present at
@@ -10261,13 +9729,9 @@ def build_control_scheme(identity=None) -> Dict[str, Any]:
         "aim_right": {"key": "Right", "qt": "Key_Right", "action": "aim_right", "layer": "core"},
         "aim_up": {"key": "Up", "qt": "Key_Up", "action": "aim_up", "layer": "core"},
         "aim_down": {"key": "Down", "qt": "Key_Down", "action": "aim_down", "layer": "core"},
-        "interact": {"key": "Mouse2", "qt": "MouseButton.RightButton", "action": "interact", "layer": "core"},
-        "fire_create": {"key": "Mouse1", "qt": "MouseButton.LeftButton", "action": "fire_tool", "layer": "core"},
-        "fly_up": {"key": "Space", "qt": "Key_Space", "action": "fly_up", "layer": "core"},
-        "fly_down": {"key": "Ctrl", "qt": "Key_Control", "action": "fly_down", "layer": "core"},
+        "activate": {"key": "Mouse1", "qt": "MouseButton.LeftButton", "action": "activate", "layer": "core"},
+        "pause": {"key": "Space", "qt": "Key_Space", "action": "pause_toggle", "layer": "core"},
         "help": {"key": "F1", "qt": "Key_F1", "action": "help", "layer": "core"},
-        "closet": {"key": "H", "qt": "Key_H", "action": "closet", "layer": "core"},
-        "client_mode": {"key": "J", "qt": "Key_J", "action": "client_mode", "layer": "core"},
         "mute": {"key": "M", "qt": "Key_M", "action": "mute", "layer": "core"},
         "sprint": {"key": "Shift", "qt": "Key_Shift", "action": "sprint", "layer": "core"},
     }
@@ -10275,17 +9739,21 @@ def build_control_scheme(identity=None) -> Dict[str, Any]:
     # --- layer-gated binds ---
     if layers.get("economy"):
         binds["inventory"] = {"key": "I", "qt": "Key_I", "action": "inventory", "layer": "economy"}
+        binds["store"] = {"key": "B", "qt": "Key_B", "action": "store", "layer": "economy"}
     if layers.get("quests"):
-        pass
+        binds["quests"] = {"key": "J", "qt": "Key_J", "action": "quests", "layer": "quests"}
     if layers.get("world_travel"):
+        binds["loom"] = {"key": "L", "qt": "Key_L", "action": "loom_scan", "layer": "world_travel"}
         binds["teleport"] = {"key": "T", "qt": "Key_T", "action": "teleport_hint", "layer": "world_travel"}
         binds["report"] = {"key": "R", "qt": "Key_R", "action": "report", "layer": "world_travel"}
     if layers.get("combat"):
         binds["engage"] = {"key": "F", "qt": "Key_F", "action": "engage", "layer": "combat"}
+        binds["dodge"] = {"key": "Q", "qt": "Key_Q", "action": "dodge", "layer": "combat"}
     if layers.get("social"):
         binds["chess"] = {"key": "C", "qt": "Key_C", "action": "chess_toggle", "layer": "social"}
         binds["invite"] = {"key": "Y", "qt": "Key_Y", "action": "invite", "layer": "social"}
     if layers.get("creative"):
+        binds["selfgen"] = {"key": "G", "qt": "Key_G", "action": "selfgen", "layer": "creative"}
         binds["triad"] = {"key": "V", "qt": "Key_V", "action": "triad", "layer": "creative"}
     if layers.get("cinematic"):
         binds["cam_reset"] = {"key": "Home", "qt": "Key_Home", "action": "cam_reset", "layer": "cinematic"}
@@ -10297,6 +9765,19 @@ def build_control_scheme(identity=None) -> Dict[str, Any]:
         binds["network"] = {"key": "N", "qt": "Key_N", "action": "network_status", "layer": "network"}
     if layers.get("radio"):
         binds["radio"] = {"key": "U", "qt": "Key_U", "action": "radio_panel", "layer": "radio"}
+
+    # STABLE_PANE_KEYS_2026: persistent game/system panes use the documented
+    # single-key map regardless of which optional gameplay layers are active.
+    binds.update({
+        "quests": {"key": "Q", "qt": "Key_Q", "action": "quests", "layer": "system_panes"},
+        "journal": {"key": "J", "qt": "Key_J", "action": "journal", "layer": "system_panes"},
+        "inventory": {"key": "I", "qt": "Key_I", "action": "inventory", "layer": "system_panes"},
+        "skills": {"key": "K", "qt": "Key_K", "action": "skills", "layer": "system_panes"},
+        "server": {"key": "L", "qt": "Key_L", "action": "server", "layer": "system_panes"},
+        "crafting": {"key": "B", "qt": "Key_B", "action": "crafting", "layer": "system_panes"},
+        "gameplay": {"key": "G", "qt": "Key_G", "action": "gameplay", "layer": "system_panes"},
+        "closet": {"key": "H", "qt": "Key_H", "action": "closet", "layer": "system_panes"},
+    })
 
     # --- macros: grow with complexity (1..N) ---
     macros = [
@@ -10336,15 +9817,6 @@ def build_control_scheme(identity=None) -> Dict[str, Any]:
             "key": key, "qt": qt, "action": action, "layer": "macro", "label": desc,
         }
 
-    binds.update({
-        "quests": {"key":"Q","qt":"Key_Q","action":"quests","layer":"ui"},
-        "journal": {"key":"J","qt":"Key_J","action":"journal","layer":"ui"},
-        "inventory": {"key":"I","qt":"Key_I","action":"inventory","layer":"ui"},
-        "skills": {"key":"K","qt":"Key_K","action":"skills","layer":"ui"},
-        "server": {"key":"L","qt":"Key_L","action":"server","layer":"ui"},
-        "crafting": {"key":"B","qt":"Key_B","action":"crafting","layer":"ui"},
-        "gameplay": {"key":"G","qt":"Key_G","action":"gameplay","layer":"ui"},
-    })
     return {
         "version": "controls/2026.2-auto",
         "perspective": "always",
@@ -10401,15 +9873,20 @@ def build_micro_lexicon(seed) -> Dict[str, Any]:
         "seam", "fold", "loom", "foam", "dial", "grip", "drift", "node",
         "hull", "keel", "sift", "tilt", "hum", "shade", "vernier", "chime",
     ]
-    rng = goava(seeds)
-    n_tokens = 96 + int(48 * rng.residue("micro", "count", "count"))
+    import random as _random
+    r = _random.Random(seeds)
+    n_tokens = 96 + int(48 * meum_game_residue(seeds, "micro/count"))
     sched = []
     for i in range(n_tokens):
-        op = ops[i % len(ops)] if i % 11 != 0 else rng.choose("micro", i, ops, "choose-op")
-        sched.append([i, op, round(rng.value("micro", i, 0.0, 1.0, "x"), 4),
-                      round(rng.value("micro", i, 0.0, 1.0, "y"), 4),
-                      round(rng.value("micro", i, 0.0, 1.0, "z"), 4)])
-    return {"version":"micro/2026.1", "ops":ops, "schedule":sched, "seed_scribed":True, "goava_version":rng.VERSION}
+        op = ops[i % len(ops)] if i % 11 != 0 else ops[r.randrange(len(ops))]
+        sched.append([
+            i,
+            op,
+            round(r.random(), 4),
+            round(r.random(), 4),
+            round(r.random(), 4),
+        ])
+    return {"version": "micro/2026.1", "ops": ops, "schedule": sched, "seed_scribed": True}
 
 
 def build_how_to_play(identity, triad=None, controls=None) -> str:
@@ -10443,11 +9920,8 @@ AUTO CONTROLS (derived from this creation — complexity {cx} / {cl})
   Active layers        :  {layers}
   Perspective movement :  {mov.get('forward', 'W')} {mov.get('back', 'S')} {mov.get('left', 'A')} {mov.get('right', 'D')}
   Aim / look           :  mouse move (+ arrow keys)
-  Interact             :  right click (collect, harvest, inspect, enter, follow)
-  Fire / create         :  left click  (uses selected tool)
-  Fly up               :  Space       Fly down: Ctrl/C
-  Select tool           :  Q / E
-  Pause / menu          :  ESC
+  Activate             :  left click  (collect, harvest, talk, portal)
+  Pause / toggle       :  Space
   Sprint               :  Shift
   Help / how-to-play   :  F1        Mute: M
   Extra binds (appear only when the layer is live on this package):
@@ -10501,6 +9975,69 @@ were live this session.
 """
 
 
+def seed_script_state(seed_script, t=0.0):
+    """Evaluate a seed program into numeric variables and a returned vector."""
+    import ast as _ast
+    import re as _re
+    raw = str(seed_script or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    raw = _re.sub(r"(?m)^(\s*)(x|y|z|r|theta|phi)\s*\(\s*t\s*\)\s*=", r"\1\2 =", raw)
+    if not raw:
+        return {"values": [], "vars": {}}
+    env = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
+    env.update({"t": float(t), "MEUM": MEUM, "PHI": PHI, "pi": math.pi, "tau": math.tau, "abs": abs, "min": min, "max": max, "sum": sum, "range": range})
+    env.update({
+        "zeta": lambda q: sum(1.0/(k**max(1.000001,float(q))) for k in range(1,65)),
+        "eta": lambda q: sum(((-1.0)**(k-1))/(k**max(0.05,float(q))) for k in range(1,97)),
+        "dirichlet_l": lambda q, mod=3: sum((0.0 if k%max(2,int(abs(mod)))==0 else (1.0 if (k%max(2,int(abs(mod))))%2 else -1.0))/(k**max(0.05,float(q))) for k in range(1,97)),
+        "lfunction": lambda q, mod=3: sum((0.0 if k%max(2,int(abs(mod)))==0 else (1.0 if (k%max(2,int(abs(mod))))%2 else -1.0))/(k**max(0.05,float(q))) for k in range(1,97)),
+    })
+    lines = [ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    try:
+        last = lines[-1].strip(); body = list(lines)
+        if last.lower().startswith("return "):
+            body[-1] = f"_result = ({last[7:].strip()})"
+        elif not _re.match(r"^(if|elif|else|for|while|def|class|with|try|except|finally)\b", last) and not _re.match(r"^[A-Za-z_]\w*\s*(?:\+=|-=|\*=|/=|%=|=)(?!=)", last):
+            body[-1] = f"_result = ({last})"
+        local = dict(env); local["_result"] = None
+        import ot_script_math as _otm
+        exec(_otm.compile_script("\n".join(body), "<game-seed>", "exec", local), _otm.install({"__builtins__": {}}), local)
+        result = local.get("_result"); vals = list(result) if isinstance(result, (list, tuple)) else ([result] if isinstance(result, (int, float)) else [])
+        vals = [float(v) for v in vals if isinstance(v, (int, float)) and math.isfinite(float(v))]
+        vars_ = {k: float(v) for k,v in local.items() if not k.startswith("_") and k not in env and isinstance(v,(int,float)) and math.isfinite(float(v))}
+        return {"values": vals, "vars": vars_}
+    except Exception:
+        return {"values": [], "vars": {}}
+
+
+def seed_script_channels(seed_script, t=0.0):
+    """Map arbitrary seed variables to shared scalar/x/y/z channels."""
+    st = seed_script_state(seed_script, t); v = st["vars"]; vals = st["values"]
+    x, y, z = v.get("x"), v.get("y"), v.get("z")
+    if x is None and v.get("r") is not None and v.get("theta") is not None:
+        x = v["r"] * math.cos(v["theta"]); y = v["r"] * math.sin(v["theta"])
+    if x is None and len(vals) >= 2:
+        x, y = vals[0], vals[1]; z = vals[2] if len(vals) >= 3 else z
+    x, y, z = float(x or 0.0), float(y or 0.0), float(z or 0.0)
+    scalar = (0.50*x + 0.35*y + 0.15*z) / (1.0 + 0.50*abs(x) + 0.35*abs(y) + 0.15*abs(z)) if (x or y or z) else (float(vals[0]) if vals else 0.0)
+    radial = math.sqrt(x*x + y*y + z*z)
+    angle = math.atan2(y, x)
+    s_q = max(1.000001, abs(float(vals[0] if vals else x)) + 2.0)
+    mod = 3
+    channels = {
+        "radial": radial, "angle": angle,
+        "energy": math.tanh(0.5*(x*x+y*y+z*z)),
+        "curvature": math.tanh(abs(x*y+y*z+z*x)),
+        "phase": math.fmod(float(t)+angle, math.tau),
+        "zeta": sum(1.0/(k**s_q) for k in range(1,65)),
+        "eta": sum(((-1.0)**(k-1))/(k**s_q) for k in range(1,97)),
+        "lfunction": sum((0.0 if k%mod==0 else (1.0 if (k%mod)%2 else -1.0))/(k**s_q) for k in range(1,97)),
+    }
+    for key, value in v.items():
+        channels[key] = float(value)
+    channels["variables"] = sum(math.tanh(value) for key, value in v.items() if key not in ("x", "y", "z")) / max(1, len([key for key in v if key not in ("x", "y", "z")]))
+    return {"scalar": float(scalar), "x": x, "y": y, "z": z, "values": vals, "vars": v, "channels": channels}
+
+
 def triad_of(seed, identity=None) -> Dict[str, Any]:
     t = build_triad_quantities(seed)
     if identity is not None:
@@ -10518,6 +10055,62 @@ def game_triad(seed) -> Dict[str, Any]:
     package can be cross-verified to have come from one project (and one seed).
     """
     return build_triad_quantities(seed)
+
+
+def build_game_media_capability_contract(seed, composition_meta=None, identity=None):
+    """Describe the supported audio/video-to-game bridge in a reproducible form.
+
+    This manifest is intentionally data-only: game renderers may consume the
+    same normalized channels to build HUDs, objects, materials, animations,
+    scene transitions, and sound responses without mutating source projects.
+    Unknown future channels can be added without invalidating existing exports.
+    """
+    meta = composition_meta if isinstance(composition_meta, dict) else {}
+    ident = identity if isinstance(identity, dict) else (identity.to_dict() if hasattr(identity, 'to_dict') else {})
+    fingerprint = str(ident.get('composition_fingerprint') or hashlib.sha256((str(_safe_int_seed(seed)) + json.dumps(meta, sort_keys=True, default=str)).encode('utf-8')).hexdigest()[:24])
+    audio = {
+        'analysis_channels': ['rms', 'peak', 'onset', 'beat_phase', 'tempo', 'pitch', 'chord_root', 'chord_intervals', 'spectral_centroid', 'spectral_flux', 'stereo_width', 'instrument_envelopes'],
+        'render_outputs': ['pcm_float', 'wav', 'music_bed', 'live_sfx', 'per_instrument_stems'],
+        'game_bindings': ['ui_pulse', 'object_motion', 'material_emission', 'particle_rate', 'camera_shake', 'animation_rate', 'event_trigger', 'adaptive_music'],
+        'normalization': 'finite_clamped_0_to_1_for_control_signals',
+    }
+    video = {
+        'frame_outputs': ['rgb24', 'rgba32', 'video_file', 'live_frame'],
+        'visual_channels': ['layer_weights', 'opacity', 'hue', 'depth', 'parallax', 'motion_vectors', 'masks', 'scene_phase', 'canonical_identity'],
+        'game_bindings': ['hud_layout', 'sprite_and_mesh_parameters', 'texture_materials', 'world_objects', 'environment', 'particles', 'camera', 'transitions', 'ui_theme'],
+        'asset_families': list(TEXTURE_FAMILIES),
+        'model_primitives': list(MODEL_PRIMITIVES),
+    }
+    media = meta.get('game_bound_media') if isinstance(meta.get('game_bound_media'), dict) else {}
+    return {
+        'schema': 'groovebox.game-media-bridge.v1',
+        'seed': _safe_int_seed(seed),
+        'composition_fingerprint': fingerprint,
+        'deterministic': True,
+        'audio': audio,
+        'video': video,
+        'game_objects': {
+            'procedural_generation': True,
+            'supports': ['ui_components', 'sprites', 'meshes', 'materials', 'objects', 'environments', 'animations', 'particles', 'audio_events', 'scene_graphs'],
+            'seeded_asset_manifest': True,
+            'bound_media_present': bool(media),
+            'user_media_staged_package_relative': True,
+        },
+        'interaction': {
+            'audio_to_visual': True,
+            'visual_to_audio': True,
+            'game_event_to_audio_visual': True,
+            'canonical_context_shared': True,
+            'frame_timing': 'explicit_frame_index',
+            'random_probability': False,
+        },
+        'data_protection': {
+            'source_project_mutated': False,
+            'external_paths_rewritten_to_package_relative': True,
+            'package_local_userdata_boundary': 'ProtectedFS',
+            'private_media_embedded_only_when_explicitly_bound': True,
+        },
+    }
 
 
 _REPLACEMENTS = (
@@ -10583,8 +10176,50 @@ def generate_game_script(identity: GameIdentity, composition_meta: Optional[Dict
 
 
 
+def _stage_bound_game_media(out_dir: str, composition_meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Copy bound carrier/operator media into the generated package and rewrite
+    paths package-relative.  Missing files remain empty; source project files
+    are never modified.
+    """
+    import copy as _copy
+    meta = _copy.deepcopy(composition_meta or {})
+    gm = meta.get("game_bound_media")
+    if not isinstance(gm, dict):
+        return meta
+    media_dir = os.path.join(out_dir, "media")
+    os.makedirs(media_dir, exist_ok=True)
+    used = {}
+    def stage(path, label):
+        path = os.path.abspath(os.path.expanduser(str(path or "")))
+        if not path or not os.path.isfile(path): return ""
+        key = os.path.realpath(path)
+        if key in used: return used[key]
+        ext = os.path.splitext(path)[1][:12]
+        digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:12]
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(label))[:48] or "media"
+        name = f"{safe}_{digest}{ext}"
+        dst = os.path.join(media_dir, name)
+        shutil.copy2(path, dst)
+        rel = os.path.join("media", name).replace(os.sep, "/")
+        used[key] = rel
+        return rel
+    car = gm.get("carrier")
+    if isinstance(car, dict):
+        car["audio_path"] = stage(car.get("audio_path"), "carrier_audio")
+        car["video_path"] = stage(car.get("video_path"), "carrier_video")
+    inst = gm.get("instruments")
+    if isinstance(inst, list):
+        for i, rec in enumerate(inst):
+            if not isinstance(rec, dict): continue
+            label = rec.get("name") or f"instrument_{i}"
+            rec["audio_path"] = stage(rec.get("audio_path"), f"{label}_audio")
+            rec["video_path"] = stage(rec.get("video_path"), f"{label}_video")
+    return meta
+
+
 def export_game_files(identity: GameIdentity, out_dir: str, composition_meta: Optional[Dict[str, Any]] = None, extra_files: Optional[Dict[str, Any]] = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
+    composition_meta = _stage_bound_game_media(out_dir, composition_meta)
     script_path = os.path.join(out_dir, f"game_{identity.composition_fingerprint}.py")
     with open(script_path, "w", encoding="utf-8") as f:
         f.write(generate_game_script(identity, composition_meta))
@@ -10630,8 +10265,7 @@ def export_game_files(identity: GameIdentity, out_dir: str, composition_meta: Op
     except Exception:
         pass
     meta_path = os.path.join(out_dir, f"game_{identity.composition_fingerprint}.json")
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(identity.to_dict(), f, indent=2)
+    __import__("safe_io").atomic_write_json(meta_path, identity.to_dict(), indent=2, encoding="utf-8")
     # REVERSE_ENGINEERING: the package carries only self-describing artifacts.
     # optional extra_files (e.g. the groovebox export manifest → provenance.json)
     # make the composition's exact main-window inputs recoverable from the package.
@@ -10639,34 +10273,33 @@ def export_game_files(identity: GameIdentity, out_dir: str, composition_meta: Op
         if not extra_name or not extra_name.replace("_", "").isalnum() and "." not in extra_name:
             continue
         try:
-            with open(os.path.join(out_dir, str(extra_name)), "w", encoding="utf-8") as f:
-                json.dump(extra_obj, f, indent=2, sort_keys=True)
+            __import__("safe_io").atomic_write_json(os.path.join(out_dir, str(extra_name)), extra_obj, indent=2, sort_keys=True, encoding="utf-8")
         except Exception:
             pass
     # Instrument → asset manifest (models, textures, materials, SFX, software kind)
     asset_path = os.path.join(out_dir, f"assets_{identity.composition_fingerprint}.json")
-    with open(asset_path, "w", encoding="utf-8") as f:
-        json.dump(identity.asset_manifest or build_asset_manifest(
+    __import__("safe_io").atomic_write_json(asset_path, identity.asset_manifest or build_asset_manifest(
             _safe_int_seed(identity.seed),
             identity.model_sets_1d, identity.model_sets_2d, identity.model_sets_3d,
             identity.texture_family, identity.material_spec or {},
             identity.sfx_bank or [], identity.software_kind or "videogame",
-        ), f, indent=2, sort_keys=True)
+        ), indent=2, sort_keys=True, encoding="utf-8")
     # Lattice coverage proof (shows radio_toolkit and other kinds are reachable)
     proof_path = os.path.join(out_dir, "software_lattice_proof.json")
-    with open(proof_path, "w", encoding="utf-8") as f:
-        json.dump(prove_software_lattice(48), f, indent=2, sort_keys=True)
+    __import__("safe_io").atomic_write_json(proof_path, prove_software_lattice(48), indent=2, sort_keys=True, encoding="utf-8")
     # Multimodal contract — every package declares always sound + visual + UI
     contract_path = os.path.join(out_dir, "multimodal_contract.json")
-    with open(contract_path, "w", encoding="utf-8") as f:
-        json.dump({
+    __import__("safe_io").atomic_write_json(contract_path, {
             **MULTIMODAL_CONTRACT,
             "software_kind": identity.software_kind,
             "title": identity.title,
             "fingerprint": identity.composition_fingerprint,
             "triad": triad_of(identity.seed, identity.to_dict()),
             "how_to_play": "HOW_TO_PLAY.md",
-        }, f, indent=2, sort_keys=True)
+        }, indent=2, sort_keys=True, encoding="utf-8")
+    # Full audio/video-to-game output capability contract for UI/object generation.
+    media_contract_path = os.path.join(out_dir, "game_media_capabilities.json")
+    __import__("safe_io").atomic_write_json(media_contract_path, build_game_media_capability_contract(identity.seed, composition_meta, identity), indent=2, sort_keys=True, encoding="utf-8")
     _write_launchers(out_dir, identity.composition_fingerprint)
     _write_package_readme(out_dir, identity)
     # THREE-PATHWAY_CONTRACT: every package also ships the play guide and the
@@ -10679,8 +10312,7 @@ def export_game_files(identity: GameIdentity, out_dir: str, composition_meta: Op
     except Exception:
         pass
     try:
-        with open(os.path.join(out_dir, "triad.json"), "w", encoding="utf-8") as f:
-            json.dump(triad, f, indent=2, sort_keys=True)
+        __import__("safe_io").atomic_write_json(os.path.join(out_dir, "triad.json"), triad, indent=2, sort_keys=True, encoding="utf-8")
     except Exception:
         pass
     # The package carries its own provisioning: identical dependency-install
@@ -10711,23 +10343,6 @@ Input contract: {input_schema}
 World:  objective={objective}  difficulty={difficulty}  level={level_type}
         sigils={sigil_count}  world_fingerprint={world_fingerprint}
 Fingerprint: {composition_fingerprint}
-
-EQUATIONS / PROOF OF CONCEPT
-----------------------------
-Constants: M = Meum (~1.19758), Phi = golden ratio, Mn = (M-1)/M.
-Unit residue: r(s,k) = blake2b(s|k) / 2^64 in [0,1) — order-independent.
-Audio closed form:
-  y(t) = sum_h (Mn/h) * W(phi(t)*h) * (1 + d_AM * L_AM) with free FM/PM;
-  phase0 = 0 at track start; sample 0 amplitude = 0;
-  no filters, EQ, drive, limiter, normalizer, or soft Nyquist clamp.
-Visual closed form:
-  visual(s,i,t,X) = Pi(r(s,.), kind_i, X_audio) — pure trigonometric projection.
-Chunk LODs: pure function of (s, cx, cz, lod); far field = residual billboard only.
-Engine attenuation: w_e = mask_e * a_e scales scenograph spin/grid/hue toward
-  randomizer (scatter), phase_lock (grid), goava (lattice), euclidean (rhythm),
-  seeded (variation).
-Determinism check: same seed + same inputs => same composition_fingerprint and
-  reproducible world; networking only transports player inputs and host snapshots.
 
 MULTIMODAL CONTRACT (always on)
 -------------------------------
@@ -10769,15 +10384,12 @@ HOW TO PLAY
 Fixed controls, identical in every generated software:
     Perspective movement :  W S A D
     Aim / look           :  mouse move
-    Interact             :  right click
-    Fire / create tool   :  left click
-    Fly up / down        :  Space / Ctrl+C
-    Select tool          :  Q / E
-    Pause / menu         :  ESC          Sprint: Shift
+    Activate             :  left click
+    Pause / toggle       :  Space        Sprint: Shift
     How to play          :  F1           Mute: M
     Key macros           :  1..8 (orbit, vitals, quest, triad, loam scan,
                                store, sfx burst, self-gen probe)
-Chat / console commands: /help  /report  /triad  /controls  /chess  /invite  /host  /client
+Chat / console commands: /help  /report  /triad  /controls  /chess  /invite
                          /tp <name|#>  /lore  /loom  /gen <seed>  /buy  /equip
 Two-player chess (hot-seat, ONE screen): at seeded moments the game calls a
 friend over; /chess opens the board and the prompt hands the controls to
@@ -11274,8 +10886,7 @@ def write_formats_manifest(directory: str) -> str:
         },
     }
     path = os.path.join(directory, "formats.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2, sort_keys=True)
+    __import__("safe_io").atomic_write_json(path, manifest, indent=2, sort_keys=True, encoding="utf-8")
     return path
 
 
@@ -11344,7 +10955,7 @@ fi
 
 set -e
 
-PIP_DEPS="numpy scipy PyQt6 sounddevice Pillow"
+PIP_DEPS="numpy PyQt6 sounddevice Pillow"
 
 if [ "$DISTRO" = "fedora" ]; then
   echo "==> Enabling RPM Fusion (free + nonfree) for full ffmpeg codecs..."
@@ -11367,17 +10978,25 @@ else
 fi
 
 echo "==> Installing Python packages: $PIP_DEPS"
-python3 -m pip install --upgrade pip wheel
-python3 -m pip install $PIP_DEPS
+# GROOVEBOX_R123_PEP668_SAFE_PIP_20261119: Debian 12+, Ubuntu 23.04+, Fedora 38+ and Homebrew mark the system
+# Python "externally managed" (PEP 668) and refuse a plain pip install, which aborted this script under set -e.
+gb_pip(){ python3 -m pip install "$@" 2>/dev/null || python3 -m pip install --break-system-packages "$@"; }
+gb_pip --upgrade pip wheel || true
+gb_pip $PIP_DEPS
 
 echo "==> Placing codec binaries into /bin ..."
 FF=$(command -v ffmpeg || true)
 FP=$(command -v ffprobe || true)
-if [ -n "$FF" ]; then cp -f "$FF" /bin/ffmpeg || ln -sf "$FF" /bin/ffmpeg; fi
-if [ -n "$FP" ]; then cp -f "$FP" /bin/ffprobe || ln -sf "$FP" /bin/ffprobe; fi
+# GROOVEBOX_R123_USRMERGE_SAFE_CODEC_LINK_20261119: on merged-/usr systems /bin/ffmpeg IS the package binary;
+# copying it onto itself fails and the old "ln -sf" fallback replaced the real ffmpeg with a link to itself.
+gb_place(){ src="$1"; dst="$2"; [ -n "$src" ] || return 0
+  if [ -e "$dst" ] && [ "$(readlink -f "$src")" = "$(readlink -f "$dst")" ]; then return 0; fi
+  cp -f "$src" "$dst" 2>/dev/null || ln -sf "$(readlink -f "$src")" "$dst" 2>/dev/null || true; }
+gb_place "$FF" /bin/ffmpeg
+gb_place "$FP" /bin/ffprobe
 
 echo "==> Verify:"
-python3 -c "import numpy, scipy, PyQt6.QtCore, sounddevice, PIL; print('python deps OK')"
+python3 -c "import numpy, PyQt6.QtCore, sounddevice, PIL; print('python deps OK')"
 command -v ffmpeg; command -v ffprobe
 ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "libx264|aac|libvpx|libvorbis" | sed 's/^/  encoder: /' | head -6
 echo "==> Done."
@@ -11409,9 +11028,12 @@ echo "==> brew python + ffmpeg (full codec suite)..."
 brew install python ffmpeg || brew upgrade python ffmpeg
 
 echo "==> pip dependencies (shared: host app + exported games)..."
-PIP_DEPS="numpy scipy PyQt6 sounddevice Pillow"
-python3 -m pip install --upgrade pip wheel
-python3 -m pip install $PIP_DEPS
+PIP_DEPS="numpy PyQt6 sounddevice Pillow"
+# GROOVEBOX_R123_PEP668_SAFE_PIP_20261119: Debian 12+, Ubuntu 23.04+, Fedora 38+ and Homebrew mark the system
+# Python "externally managed" (PEP 668) and refuse a plain pip install, which aborted this script under set -e.
+gb_pip(){ python3 -m pip install "$@" 2>/dev/null || python3 -m pip install --break-system-packages "$@"; }
+gb_pip --upgrade pip wheel || true
+gb_pip $PIP_DEPS
 
 echo "==> Codec binaries into the resolver's lookup path ..."
 FF=$(command -v ffmpeg || true)
@@ -11419,12 +11041,18 @@ FP=$(command -v ffprobe || true)
 for pair in "ffmpeg|$FF" "ffprobe|$FP"; do
   name="${pair%%|*}"; path="${pair#*|}"
   if [ -n "$path" ]; then
-    ln -sf "$path" "/bin/$name" 2>/dev/null || ln -sf "$path" "/usr/local/bin/$name" 2>/dev/null || true
+    real="$(cd "$(dirname "$path")" && pwd -P)/$(basename "$path")"
+    for dst in "/bin/$name" "/usr/local/bin/$name"; do
+      # GROOVEBOX_R123_USRMERGE_SAFE_CODEC_LINK_20261119: never relink a binary onto itself (Intel Homebrew
+      # installs ffmpeg in /usr/local/bin; "ln -sf" there replaced it with a self-link).
+      if [ -e "$dst" ] && [ "$(cd "$(dirname "$dst")" && pwd -P)/$(basename "$dst")" = "$real" ]; then break; fi
+      ln -sf "$real" "$dst" 2>/dev/null && break
+    done
   fi
 done
 
 echo "==> Verify:"
-python3 -c "import numpy, scipy, PyQt6.QtCore, sounddevice, PIL; print('python deps OK')"
+python3 -c "import numpy, PyQt6.QtCore, sounddevice, PIL; print('python deps OK')"
 command -v ffmpeg; command -v ffprobe
 ffmpeg -hide_banner -encoders >/dev/null 2>&1 && echo "ffmpeg OK"
 echo "==> Done."
@@ -11501,15 +11129,65 @@ foreach ($tool in @("ffmpeg.exe", "ffprobe.exe", "ffplay.exe")) {
 # --- pip dependencies ----------------------------------------------------
 Write-Host "==> Installing Python packages..."
 & $py -m pip install --upgrade pip wheel
-& $py -m pip install numpy scipy PyQt6 sounddevice Pillow
+& $py -m pip install numpy PyQt6 sounddevice Pillow
 
 Write-Host "==> Verify:"
-& $py -c "import numpy, scipy, PyQt6.QtCore, sounddevice, PIL; print('python deps OK')"
+& $py -c "import numpy, PyQt6.QtCore, sounddevice, PIL; print('python deps OK')"
 & (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source -hide_banner -version | Select-Object -First 1
 Write-Host "==> Done."
 Write-Host "    Restart your terminal (PATH was updated), then run:   python groovebox.py"
 '''
 }
+
+
+def stage_game_mcc_media(out_dir: str, composition_audio=None) -> Optional[str]:
+    """Put the MCC codec and (when given) the composition audio into a game folder.
+
+    GROOVEBOX_R23R_MCC_MEDIA_CODEC_20261101: composition_audio = (samples, sample_rate)
+    of the real Groovebox mixdown; the game decodes media/composition.mcc and plays
+    it as its music (exact composition, not an approximation).
+    """
+    try:
+        import mcc_media as _mm
+    except Exception:
+        return None
+    try:
+        shutil.copy2(_mm.__file__, os.path.join(out_dir, "mcc_media.py"))
+    except Exception:
+        pass
+    try:                       # MUSIC_ANALOGY_R7: the game measures its music with the same features as video
+        import audio_features as _afm
+        shutil.copy2(_afm.__file__, os.path.join(out_dir, "audio_features.py"))
+    except Exception:
+        pass
+    if composition_audio is None:
+        return None
+    samples, sr = composition_audio
+    os.makedirs(os.path.join(out_dir, "media"), exist_ok=True)
+    return _mm.encode_audio(os.path.join(out_dir, "media", "composition.mcc"),
+                            __import__("numpy").asarray(samples, dtype="float32"), int(sr))
+
+
+def package_game_mcc(identity: GameIdentity, out_mcc: str, composition_meta: Optional[Dict[str, Any]] = None,
+                     extra_files: Optional[Dict[str, Any]] = None, composition_audio=None) -> str:
+    """Package a videogame export as one .MCC package (replaces the .zip):
+    the same files as package_game_zip plus the MCC codec and, when available,
+    the real composition audio as media/composition.mcc."""
+    import mcc_media as _mm
+    tmpdir = tempfile.mkdtemp(prefix="groovebox_game_pkg_")
+    try:
+        export_game_files(identity, tmpdir, composition_meta, extra_files)
+        stage_game_mcc_media(tmpdir, composition_audio)
+        for base, _dirs, files in os.walk(tmpdir):
+            for name in files:
+                if name.endswith((".sh", ".command")):
+                    pth = os.path.join(base, name)
+                    os.chmod(pth, os.stat(pth).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.makedirs(os.path.dirname(os.path.abspath(out_mcc)) or ".", exist_ok=True)
+        return os.path.abspath(_mm.pack_tree(tmpdir, out_mcc, manifest={
+            "title": identity.title, "fingerprint": identity.composition_fingerprint}))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def package_game_zip(identity: GameIdentity, out_zip: str, composition_meta: Optional[Dict[str, Any]] = None, extra_files: Optional[Dict[str, Any]] = None) -> str:
@@ -11526,16 +11204,26 @@ def package_game_zip(identity: GameIdentity, out_zip: str, composition_meta: Opt
         export_game_files(identity, tmpdir, composition_meta, extra_files)
         os.makedirs(os.path.dirname(os.path.abspath(out_zip)) or ".", exist_ok=True)
         with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-            for name in sorted(os.listdir(tmpdir)):
-                src = os.path.join(tmpdir, name)
-                st = os.stat(src)
-                info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
-                mode = (st.st_mode & 0o777)
-                if name.endswith((".sh", ".command")):
-                    mode |= stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-                info.external_attr = (mode & 0xFFFF) << 16
-                with open(src, "rb") as fh:
-                    zf.writestr(info, fh.read())
+            for base, dirs, files in os.walk(tmpdir):
+                dirs.sort(); files.sort()
+                for name in files:
+                    src = os.path.join(base, name)
+                    arc = os.path.relpath(src, tmpdir).replace(os.sep, "/")
+                    st = os.stat(src)
+                    info = zipfile.ZipInfo(arc, date_time=(2026, 1, 1, 0, 0, 0))
+                    mode = (st.st_mode & 0o777)
+                    if name.endswith((".sh", ".command")):
+                        mode |= stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+                    info.external_attr = (mode & 0xFFFF) << 16
+                    with open(src, "rb") as fh:
+                        zf.writestr(info, fh.read())
         return os.path.abspath(out_zip)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+# GROOVEBOX_R23R_NONMODAL_DIALOGS_20261103: no dialog may block other windows.
+try:
+    import nonmodal_dialogs as _gb_nonmodal
+    _gb_nonmodal.install()
+except Exception:
+    pass
